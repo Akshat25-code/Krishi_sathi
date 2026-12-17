@@ -1,20 +1,40 @@
-import { Pool } from 'pg';
-import { 
-  FarmProfile, 
-  CropData, 
-  YieldForecast, 
-  RiskAssessment, 
-  OptimizationPlan,
+import { Pool, PoolClient } from 'pg';
+import { randomUUID } from 'crypto';
+import { withTransaction } from '../config/database';
+import {
+  FarmProfile,
+  CropData,
+  YieldForecast,
+  YieldOptimizationRecommendation,
   SensorReading,
+  SensorType,
   PerformanceMetrics,
-  CommunityInsight
+  BenchmarkComparison,
 } from '../types/intelligence';
+
+export interface IoTDeviceRegistration {
+  deviceId: string;
+  farmId: string;
+  deviceType: string;
+  deviceName?: string;
+  location: {
+    latitude: number;
+    longitude: number;
+  };
+  installationDate?: Date | string;
+  batteryLevel?: number;
+  status?: string;
+}
+
+export interface SaveSensorReadingsOptions {
+  farmId?: string;
+}
 
 /**
  * Intelligence Repository - Data Access Layer for Smart Farming Intelligence
- * 
- * This repository provides database operations for all intelligence-related data,
- * including farms, crops, predictions, risks, and optimizations.
+ *
+ * Provides transactional PostgreSQL data access operations for farms,
+ * crops, yield forecasts, IoT devices/sensor readings, and performance metrics.
  */
 export class IntelligenceRepository {
   private pool: Pool;
@@ -30,25 +50,26 @@ export class IntelligenceRepository {
   async createFarmProfile(farmProfile: FarmProfile): Promise<FarmProfile> {
     const query = `
       INSERT INTO farm_profiles (
-        farm_id, farmer_id, farm_name, location_latitude, location_longitude, 
-        location_altitude, farm_size_acres, soil_type, irrigation_type, 
+        farm_id, farmer_id, farm_name, location_latitude, location_longitude,
+        location_altitude, farm_size_acres, soil_type, irrigation_type,
         technology_level, preferred_language
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9::jsonb, $10::jsonb, $11)
       RETURNING *
     `;
 
+    const farmName = (farmProfile as FarmProfile & { farmName?: string }).farmName ?? farmProfile.farmId;
     const values = [
       farmProfile.farmId,
       farmProfile.farmerId,
-      farmProfile.farmId, // Using farmId as name for now
+      farmName,
       farmProfile.location.latitude,
       farmProfile.location.longitude,
-      farmProfile.location.altitude,
+      farmProfile.location.altitude ?? null,
       farmProfile.farmSize,
-      JSON.stringify(farmProfile.soilType),
-      JSON.stringify(farmProfile.irrigationType),
-      JSON.stringify(farmProfile.technologyLevel),
-      farmProfile.preferredLanguage
+      JSON.stringify(farmProfile.soilType ?? {}),
+      JSON.stringify(farmProfile.irrigationType ?? {}),
+      JSON.stringify(farmProfile.technologyLevel ?? {}),
+      farmProfile.preferredLanguage || 'hi',
     ];
 
     try {
@@ -62,7 +83,7 @@ export class IntelligenceRepository {
 
   async getFarmProfile(farmId: string): Promise<FarmProfile | null> {
     const query = 'SELECT * FROM farm_profiles WHERE farm_id = $1';
-    
+
     try {
       const result = await this.pool.query(query, [farmId]);
       return result.rows.length > 0 ? this.mapRowToFarmProfile(result.rows[0]) : null;
@@ -72,16 +93,25 @@ export class IntelligenceRepository {
     }
   }
 
-  async updateFarmProfile(farmId: string, updates: Partial<FarmProfile>): Promise<FarmProfile | null> {
-    const setClause = [];
-    const values = [];
+  async updateFarmProfile(
+    farmId: string,
+    updates: Partial<FarmProfile> & { farmName?: string }
+  ): Promise<FarmProfile | null> {
+    const setClause: string[] = [];
+    const values: unknown[] = [];
     let paramIndex = 1;
+
+    if (updates.farmName !== undefined) {
+      setClause.push(`farm_name = $${paramIndex++}`);
+      values.push(updates.farmName);
+    }
 
     if (updates.location) {
       setClause.push(`location_latitude = $${paramIndex++}`);
+      values.push(updates.location.latitude);
       setClause.push(`location_longitude = $${paramIndex++}`);
-      values.push(updates.location.latitude, updates.location.longitude);
-      
+      values.push(updates.location.longitude);
+
       if (updates.location.altitude !== undefined) {
         setClause.push(`location_altitude = $${paramIndex++}`);
         values.push(updates.location.altitude);
@@ -93,7 +123,22 @@ export class IntelligenceRepository {
       values.push(updates.farmSize);
     }
 
-    if (updates.preferredLanguage) {
+    if (updates.soilType !== undefined) {
+      setClause.push(`soil_type = $${paramIndex++}::jsonb`);
+      values.push(JSON.stringify(updates.soilType));
+    }
+
+    if (updates.irrigationType !== undefined) {
+      setClause.push(`irrigation_type = $${paramIndex++}::jsonb`);
+      values.push(JSON.stringify(updates.irrigationType));
+    }
+
+    if (updates.technologyLevel !== undefined) {
+      setClause.push(`technology_level = $${paramIndex++}::jsonb`);
+      values.push(JSON.stringify(updates.technologyLevel));
+    }
+
+    if (updates.preferredLanguage !== undefined) {
       setClause.push(`preferred_language = $${paramIndex++}`);
       values.push(updates.preferredLanguage);
     }
@@ -102,12 +147,12 @@ export class IntelligenceRepository {
       return await this.getFarmProfile(farmId);
     }
 
-    setClause.push(`updated_at = CURRENT_TIMESTAMP`);
+    setClause.push('updated_at = CURRENT_TIMESTAMP');
     values.push(farmId);
 
     const query = `
-      UPDATE farm_profiles 
-      SET ${setClause.join(', ')} 
+      UPDATE farm_profiles
+      SET ${setClause.join(', ')}
       WHERE farm_id = $${paramIndex}
       RETURNING *
     `;
@@ -125,11 +170,24 @@ export class IntelligenceRepository {
   // CROP DATA OPERATIONS
   // ============================================================================
 
-  async createCropData(cropData: CropData): Promise<CropData> {
+  async createCropData(cropData: CropData, farmId?: string): Promise<CropData> {
+    const resolvedFarmId = (farmId ?? cropData.farmId ?? '').trim();
+    if (!resolvedFarmId) {
+      throw new Error('Explicit farmId is required to create crop data');
+    }
+
+    const plantingDate = this.normalizeDate(cropData.plantingDate, 'cropData.plantingDate');
+    const expectedHarvestDate = cropData.expectedHarvestDate
+      ? this.normalizeDate(cropData.expectedHarvestDate, 'cropData.expectedHarvestDate')
+      : null;
+
+    const healthScore =
+      (cropData.currentHealth as { score?: number } | undefined)?.score ?? null;
+
     const query = `
       INSERT INTO crop_data (
-        crop_id, farm_id, crop_type, variety, planting_date, 
-        expected_harvest_date, current_growth_stage, area_planted_acres, 
+        crop_id, farm_id, crop_type, variety, planting_date,
+        expected_harvest_date, current_growth_stage, area_planted_acres,
         target_yield_kg, current_health_score
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
       RETURNING *
@@ -137,15 +195,15 @@ export class IntelligenceRepository {
 
     const values = [
       cropData.cropId,
-      cropData.cropId.split('_')[0], // Extract farm_id from crop_id
+      resolvedFarmId,
       cropData.cropType,
-      cropData.variety,
-      cropData.plantingDate,
-      cropData.expectedHarvestDate,
-      cropData.currentGrowthStage,
+      cropData.variety ?? null,
+      plantingDate,
+      expectedHarvestDate,
+      cropData.currentGrowthStage ?? null,
       cropData.areaPlanted,
-      cropData.targetYield,
-      0.8 // Default health score
+      cropData.targetYield ?? null,
+      healthScore,
     ];
 
     try {
@@ -159,10 +217,10 @@ export class IntelligenceRepository {
 
   async getCropsByFarmId(farmId: string): Promise<CropData[]> {
     const query = 'SELECT * FROM crop_data WHERE farm_id = $1 ORDER BY planting_date DESC';
-    
+
     try {
       const result = await this.pool.query(query, [farmId]);
-      return result.rows.map(row => this.mapRowToCropData(row));
+      return result.rows.map((row) => this.mapRowToCropData(row));
     } catch (error) {
       console.error('Error getting crops by farm ID:', error);
       throw new Error(`Failed to get crops: ${this.getErrorMessage(error)}`);
@@ -171,8 +229,8 @@ export class IntelligenceRepository {
 
   async updateCropGrowthStage(cropId: string, growthStage: string): Promise<CropData | null> {
     const query = `
-      UPDATE crop_data 
-      SET current_growth_stage = $1, updated_at = CURRENT_TIMESTAMP 
+      UPDATE crop_data
+      SET current_growth_stage = $1, updated_at = CURRENT_TIMESTAMP
       WHERE crop_id = $2
       RETURNING *
     `;
@@ -191,111 +249,163 @@ export class IntelligenceRepository {
   // ============================================================================
 
   async saveYieldForecast(forecast: YieldForecast): Promise<YieldForecast> {
-    const client = await this.pool.connect();
-    
+    const forecastDate = this.normalizeDate(forecast.forecastDate, 'forecast.forecastDate');
+
     try {
-      await client.query('BEGIN');
+      return await withTransaction(async (client) => {
+        const forecastId = `forecast_${randomUUID()}`;
+        const validUntil = new Date(Date.now() + 24 * 60 * 60 * 1000);
 
-      // Insert yield forecast
-      const forecastQuery = `
-        INSERT INTO yield_forecasts (
-          forecast_id, crop_id, forecast_date, predicted_yield_kg, 
-          confidence_level, model_version, scenario_type, valid_until
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        RETURNING *
-      `;
+        const forecastQuery = `
+          INSERT INTO yield_forecasts (
+            forecast_id, crop_id, forecast_date, predicted_yield_kg,
+            confidence_level, model_version, scenario_type, valid_until
+          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+          RETURNING *
+        `;
 
-      const forecastId = `forecast_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-      const forecastValues = [
-        forecastId,
-        forecast.cropId,
-        forecast.forecastDate,
-        forecast.predictedYield,
-        forecast.confidenceLevel,
-        '1.0.0', // Model version
-        'MOST_LIKELY',
-        new Date(Date.now() + 24 * 60 * 60 * 1000) // Valid for 24 hours
-      ];
+        await client.query(forecastQuery, [
+          forecastId,
+          forecast.cropId,
+          forecastDate,
+          forecast.predictedYield,
+          forecast.confidenceLevel,
+          '1.0.0',
+          'MOST_LIKELY',
+          validUntil,
+        ]);
 
-      const forecastResult = await client.query(forecastQuery, forecastValues);
-
-      // Insert influencing factors
-      if (forecast.influencingFactors && forecast.influencingFactors.length > 0) {
-        for (const factor of forecast.influencingFactors) {
+        if (forecast.influencingFactors && forecast.influencingFactors.length > 0) {
           const factorQuery = `
             INSERT INTO yield_influencing_factors (
               forecast_id, factor_name, impact_score, description, is_actionable
             ) VALUES ($1, $2, $3, $4, $5)
           `;
 
-          await client.query(factorQuery, [
-            forecastId,
-            factor.factor,
-            factor.impact,
-            factor.description,
-            factor.actionable
-          ]);
+          for (const factor of forecast.influencingFactors) {
+            await client.query(factorQuery, [
+              forecastId,
+              factor.factor,
+              factor.impact,
+              factor.description,
+              factor.actionable,
+            ]);
+          }
         }
-      }
 
-      // Insert recommendations
-      if (forecast.recommendations && forecast.recommendations.length > 0) {
-        for (const recommendation of forecast.recommendations) {
+        if (forecast.recommendations && forecast.recommendations.length > 0) {
           const recQuery = `
             INSERT INTO yield_optimization_recommendations (
-              recommendation_id, forecast_id, action_description, 
-              expected_impact_kg, estimated_cost, expected_benefit, 
+              recommendation_id, forecast_id, action_description,
+              expected_impact_kg, estimated_cost, expected_benefit,
               roi_percentage, urgency_level, implementation_time_hours
             ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
           `;
 
-          const recId = `rec_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-          await client.query(recQuery, [
-            recId,
-            forecastId,
-            recommendation.action,
-            recommendation.expectedImpact,
-            recommendation.costBenefit.totalCost,
-            recommendation.costBenefit.expectedBenefit,
-            recommendation.costBenefit.roi,
-            recommendation.urgency,
-            recommendation.implementationSteps.reduce((total, step) => total + step.estimatedTime, 0) / 60 // Convert to hours
-          ]);
+          for (const recommendation of forecast.recommendations) {
+            const recId = `rec_${randomUUID()}`;
+            const implementationHours = this.computeImplementationHours(recommendation);
+
+            await client.query(recQuery, [
+              recId,
+              forecastId,
+              recommendation.action,
+              recommendation.expectedImpact,
+              recommendation.costBenefit?.totalCost ?? null,
+              recommendation.costBenefit?.expectedBenefit ?? null,
+              recommendation.costBenefit?.roi ?? null,
+              recommendation.urgency,
+              implementationHours,
+            ]);
+          }
         }
-      }
 
-      await client.query('COMMIT');
-      return { ...forecast, cropId: forecast.cropId };
-
+        return {
+          ...forecast,
+          forecastDate,
+        };
+      }, this.pool);
     } catch (error) {
-      await client.query('ROLLBACK');
       console.error('Error saving yield forecast:', error);
       throw new Error(`Failed to save yield forecast: ${this.getErrorMessage(error)}`);
-    } finally {
-      client.release();
     }
   }
 
   async getYieldForecastsByCropId(cropId: string, limit: number = 10): Promise<YieldForecast[]> {
-    const query = `
-      SELECT yf.*, 
-             array_agg(DISTINCT jsonb_build_object(
-               'factor', yif.factor_name,
-               'impact', yif.impact_score,
-               'description', yif.description,
-               'actionable', yif.is_actionable
-             )) FILTER (WHERE yif.factor_name IS NOT NULL) as influencing_factors
+    const forecastQuery = `
+      SELECT yf.*,
+             COALESCE(
+               jsonb_agg(
+                 jsonb_build_object(
+                   'factor', yif.factor_name,
+                   'impact', yif.impact_score,
+                   'description', yif.description,
+                   'actionable', yif.is_actionable
+                 )
+               ) FILTER (WHERE yif.id IS NOT NULL),
+               '[]'::jsonb
+             ) AS influencing_factors
       FROM yield_forecasts yf
       LEFT JOIN yield_influencing_factors yif ON yf.forecast_id = yif.forecast_id
-      WHERE yf.crop_id = $1 AND (yf.valid_until IS NULL OR yf.valid_until > CURRENT_TIMESTAMP)
-      GROUP BY yf.id, yf.forecast_id, yf.crop_id, yf.forecast_date, yf.predicted_yield_kg, yf.confidence_level
-      ORDER BY yf.forecast_date DESC
+      WHERE yf.crop_id = $1
+        AND (yf.valid_until IS NULL OR yf.valid_until > CURRENT_TIMESTAMP)
+      GROUP BY yf.id
+      ORDER BY yf.forecast_date DESC, yf.created_at DESC
       LIMIT $2
     `;
 
     try {
-      const result = await this.pool.query(query, [cropId, limit]);
-      return result.rows.map(row => this.mapRowToYieldForecast(row));
+      const forecastResult = await this.pool.query(forecastQuery, [cropId, limit]);
+      if (forecastResult.rows.length === 0) {
+        return [];
+      }
+
+      const forecastIds = forecastResult.rows.map((row) => row.forecast_id);
+      const recsResult = await this.pool.query(
+        `SELECT *
+         FROM yield_optimization_recommendations
+         WHERE forecast_id = ANY($1::varchar[])
+         ORDER BY created_at ASC`,
+        [forecastIds]
+      );
+
+      const recsByForecastId = new Map<string, YieldOptimizationRecommendation[]>();
+      for (const recRow of recsResult.rows) {
+        const list = recsByForecastId.get(recRow.forecast_id) ?? [];
+        const totalCost = this.parseOptionalNumeric(recRow.estimated_cost) ?? 0;
+        const expectedBenefit = this.parseOptionalNumeric(recRow.expected_benefit) ?? 0;
+        const roi = this.parseOptionalNumeric(recRow.roi_percentage) ?? 0;
+        const estimatedHours = this.parseOptionalNumeric(recRow.implementation_time_hours) ?? 0;
+
+        list.push({
+          action: recRow.action_description,
+          expectedImpact: this.parseNumeric(recRow.expected_impact_kg, 0),
+          costBenefit: {
+            totalCost,
+            expectedBenefit,
+            roi,
+            paybackPeriod: 0,
+            riskLevel: 'LOW',
+          },
+          urgency: recRow.urgency_level,
+          implementationSteps:
+            estimatedHours > 0
+              ? [
+                  {
+                    stepNumber: 1,
+                    description: recRow.action_description,
+                    estimatedTime: Math.round(estimatedHours * 60),
+                    requiredResources: [],
+                  },
+                ]
+              : [],
+        });
+        recsByForecastId.set(recRow.forecast_id, list);
+      }
+
+      return forecastResult.rows.map((row) =>
+        this.mapRowToYieldForecast(row, recsByForecastId.get(row.forecast_id) ?? [])
+      );
     } catch (error) {
       console.error('Error getting yield forecasts:', error);
       throw new Error(`Failed to get yield forecasts: ${this.getErrorMessage(error)}`);
@@ -303,82 +413,151 @@ export class IntelligenceRepository {
   }
 
   // ============================================================================
-  // SENSOR DATA OPERATIONS
+  // IOT DEVICE & SENSOR DATA OPERATIONS
   // ============================================================================
 
-  async saveSensorReadings(readings: SensorReading[]): Promise<number> {
-    if (readings.length === 0) return 0;
+  async registerIoTDevice(device: IoTDeviceRegistration): Promise<void> {
+    const farmId = (device.farmId ?? '').trim();
+    if (!farmId) {
+      throw new Error('Explicit farmId is required to register an IoT device');
+    }
 
-    const client = await this.pool.connect();
-    let savedCount = 0;
+    const installationDate = device.installationDate
+      ? this.normalizeDate(device.installationDate, 'device.installationDate')
+      : new Date();
+
+    const query = `
+      INSERT INTO iot_devices (
+        device_id, farm_id, device_type, device_name,
+        location_latitude, location_longitude, installation_date,
+        last_communication, battery_level, status
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, CURRENT_TIMESTAMP, $8, $9)
+      ON CONFLICT (device_id) DO UPDATE SET
+        farm_id = EXCLUDED.farm_id,
+        device_type = EXCLUDED.device_type,
+        device_name = COALESCE(EXCLUDED.device_name, iot_devices.device_name),
+        location_latitude = EXCLUDED.location_latitude,
+        location_longitude = EXCLUDED.location_longitude,
+        battery_level = COALESCE(EXCLUDED.battery_level, iot_devices.battery_level),
+        status = EXCLUDED.status,
+        updated_at = CURRENT_TIMESTAMP
+    `;
 
     try {
-      await client.query('BEGIN');
-
-      for (const reading of readings) {
-        // First, ensure the device exists
-        await this.ensureIoTDeviceExists(client, reading);
-
-        // Insert sensor reading
-        const query = `
-          INSERT INTO sensor_readings (
-            reading_id, device_id, timestamp, temperature, humidity, 
-            soil_moisture, soil_ph, light_intensity, wind_speed, 
-            rainfall, quality_score, calibration_status
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-          ON CONFLICT (reading_id, timestamp) DO NOTHING
-        `;
-
-        const readingId = `reading_${reading.sensorId}_${reading.timestamp.getTime()}`;
-        const values = [
-          readingId,
-          reading.sensorId,
-          reading.timestamp,
-          reading.readings.temperature,
-          reading.readings.humidity,
-          reading.readings.soilMoisture,
-          reading.readings.soilPH,
-          reading.readings.lightIntensity,
-          reading.readings.windSpeed,
-          reading.readings.rainfall,
-          reading.qualityScore,
-          'CALIBRATED'
-        ];
-
-        const result = await client.query(query, values);
-        if (result.rowCount && result.rowCount > 0) {
-          savedCount++;
-        }
-      }
-
-      await client.query('COMMIT');
-      return savedCount;
-
+      await this.pool.query(query, [
+        device.deviceId,
+        farmId,
+        device.deviceType,
+        device.deviceName ?? `${device.deviceType} Sensor`,
+        device.location.latitude,
+        device.location.longitude,
+        installationDate,
+        device.batteryLevel ?? null,
+        device.status ?? 'ACTIVE',
+      ]);
     } catch (error) {
-      await client.query('ROLLBACK');
+      console.error('Error registering IoT device:', error);
+      throw new Error(`Failed to register IoT device: ${this.getErrorMessage(error)}`);
+    }
+  }
+
+  async saveSensorReadings(
+    readings: SensorReading[],
+    options: SaveSensorReadingsOptions = {}
+  ): Promise<number> {
+    if (readings.length === 0) return 0;
+
+    try {
+      return await withTransaction(async (client) => {
+        let savedCount = 0;
+
+        for (const reading of readings) {
+          const normalizedTimestamp = this.normalizeDate(
+            reading.timestamp,
+            'reading.timestamp'
+          );
+
+          await this.ensureIoTDeviceExists(
+            client,
+            reading,
+            normalizedTimestamp,
+            options.farmId
+          );
+
+          const readingId = `reading_${reading.sensorId}_${normalizedTimestamp.getTime()}`;
+          const calibrationStatus = this.serializeCalibrationStatus(
+            reading.calibrationStatus
+          );
+
+          const insertReadingQuery = `
+            INSERT INTO sensor_readings (
+              reading_id, device_id, timestamp, temperature, humidity,
+              soil_moisture, soil_ph, light_intensity, wind_speed,
+              rainfall, quality_score, calibration_status
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+            ON CONFLICT (reading_id, timestamp) DO NOTHING
+          `;
+
+          const values = [
+            readingId,
+            reading.sensorId,
+            normalizedTimestamp,
+            reading.readings.temperature ?? null,
+            reading.readings.humidity ?? null,
+            reading.readings.soilMoisture ?? null,
+            reading.readings.soilPH ?? null,
+            reading.readings.lightIntensity ?? null,
+            reading.readings.windSpeed ?? null,
+            reading.readings.rainfall ?? null,
+            reading.qualityScore,
+            calibrationStatus,
+          ];
+
+          const result = await client.query(insertReadingQuery, values);
+          if (result.rowCount && result.rowCount > 0) {
+            savedCount++;
+          }
+        }
+
+        return savedCount;
+      }, this.pool);
+    } catch (error) {
       console.error('Error saving sensor readings:', error);
       throw new Error(`Failed to save sensor readings: ${this.getErrorMessage(error)}`);
-    } finally {
-      client.release();
     }
   }
 
   async getSensorReadings(
-    deviceId: string, 
-    startTime: Date, 
-    endTime: Date, 
+    deviceId: string,
+    startTime: Date | string,
+    endTime: Date | string,
     limit: number = 1000
   ): Promise<SensorReading[]> {
+    const normalizedStart = this.normalizeDate(startTime, 'startTime');
+    const normalizedEnd = this.normalizeDate(endTime, 'endTime');
+
     const query = `
-      SELECT * FROM sensor_readings 
-      WHERE device_id = $1 AND timestamp BETWEEN $2 AND $3 
-      ORDER BY timestamp DESC 
+      SELECT
+        sr.*,
+        d.device_type,
+        d.location_latitude,
+        d.location_longitude
+      FROM sensor_readings sr
+      INNER JOIN iot_devices d ON sr.device_id = d.device_id
+      WHERE sr.device_id = $1
+        AND sr.timestamp BETWEEN $2 AND $3
+      ORDER BY sr.timestamp DESC
       LIMIT $4
     `;
 
     try {
-      const result = await this.pool.query(query, [deviceId, startTime, endTime, limit]);
-      return result.rows.map(row => this.mapRowToSensorReading(row));
+      const result = await this.pool.query(query, [
+        deviceId,
+        normalizedStart,
+        normalizedEnd,
+        limit,
+      ]);
+      return result.rows.map((row) => this.mapRowToSensorReading(row));
     } catch (error) {
       console.error('Error getting sensor readings:', error);
       throw new Error(`Failed to get sensor readings: ${this.getErrorMessage(error)}`);
@@ -390,36 +569,48 @@ export class IntelligenceRepository {
   // ============================================================================
 
   async savePerformanceMetrics(metrics: PerformanceMetrics): Promise<PerformanceMetrics> {
+    const periodStart = this.normalizeDate(
+      metrics.period.startDate,
+      'metrics.period.startDate'
+    );
+    const periodEnd = this.normalizeDate(
+      metrics.period.endDate,
+      'metrics.period.endDate'
+    );
+
     const query = `
       INSERT INTO performance_metrics (
-        metric_id, farm_id, period_start, period_end, yield_efficiency, 
-        cost_efficiency, resource_utilization, sustainability_score, 
-        total_yield_kg, total_cost, total_revenue
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-      ON CONFLICT (metric_id) DO UPDATE SET
+        metric_id, farm_id, period_start, period_end, yield_efficiency,
+        cost_efficiency, resource_utilization, sustainability_score,
+        total_yield_kg, total_cost, total_revenue, benchmark_comparison
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12::jsonb)
+      ON CONFLICT (farm_id, period_start, period_end) DO UPDATE SET
         yield_efficiency = EXCLUDED.yield_efficiency,
         cost_efficiency = EXCLUDED.cost_efficiency,
         resource_utilization = EXCLUDED.resource_utilization,
         sustainability_score = EXCLUDED.sustainability_score,
-        total_yield_kg = EXCLUDED.total_yield_kg,
-        total_cost = EXCLUDED.total_cost,
-        total_revenue = EXCLUDED.total_revenue
+        total_yield_kg = COALESCE(EXCLUDED.total_yield_kg, performance_metrics.total_yield_kg),
+        total_cost = COALESCE(EXCLUDED.total_cost, performance_metrics.total_cost),
+        total_revenue = COALESCE(EXCLUDED.total_revenue, performance_metrics.total_revenue),
+        benchmark_comparison = EXCLUDED.benchmark_comparison,
+        updated_at = CURRENT_TIMESTAMP
       RETURNING *
     `;
 
-    const metricId = `metrics_${metrics.farmId}_${metrics.period.startDate.getTime()}`;
+    const metricId = `metrics_${metrics.farmId}_${periodStart.getTime()}_${periodEnd.getTime()}`;
     const values = [
       metricId,
       metrics.farmId,
-      metrics.period.startDate,
-      metrics.period.endDate,
+      periodStart,
+      periodEnd,
       metrics.yieldEfficiency,
       metrics.costEfficiency,
       metrics.resourceUtilization,
       metrics.sustainabilityScore,
-      0, // total_yield_kg - placeholder
-      0, // total_cost - placeholder
-      0  // total_revenue - placeholder
+      metrics.totalYieldKg ?? null,
+      metrics.totalCost ?? null,
+      metrics.totalRevenue ?? null,
+      JSON.stringify(metrics.benchmarkComparison ?? {}),
     ];
 
     try {
@@ -435,39 +626,145 @@ export class IntelligenceRepository {
   // PRIVATE HELPER METHODS
   // ============================================================================
 
-  private async ensureIoTDeviceExists(client: any, reading: SensorReading): Promise<void> {
+  private async ensureIoTDeviceExists(
+    client: PoolClient,
+    reading: SensorReading,
+    normalizedTimestamp: Date,
+    fallbackFarmId?: string
+  ): Promise<void> {
     const checkQuery = 'SELECT device_id FROM iot_devices WHERE device_id = $1';
     const checkResult = await client.query(checkQuery, [reading.sensorId]);
 
     if (checkResult.rows.length === 0) {
+      const explicitFarmId = (reading.farmId ?? fallbackFarmId ?? '').trim();
+      if (!explicitFarmId) {
+        throw new Error(
+          `IoT device "${reading.sensorId}" is not registered and no explicit farmId was provided`
+        );
+      }
+
       const insertQuery = `
         INSERT INTO iot_devices (
-          device_id, farm_id, device_type, device_name, 
-          location_latitude, location_longitude, installation_date, 
+          device_id, farm_id, device_type, device_name,
+          location_latitude, location_longitude, installation_date,
           last_communication, status
         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
       `;
 
       await client.query(insertQuery, [
         reading.sensorId,
-        'unknown_farm', // Will be updated when farm association is established
+        explicitFarmId,
         reading.sensorType,
         `${reading.sensorType} Sensor`,
         reading.location.latitude,
         reading.location.longitude,
-        new Date(),
-        reading.timestamp,
-        'ACTIVE'
+        normalizedTimestamp,
+        normalizedTimestamp,
+        'ACTIVE',
       ]);
     } else {
-      // Update last communication
       const updateQuery = `
-        UPDATE iot_devices 
-        SET last_communication = $1 
+        UPDATE iot_devices
+        SET last_communication = CASE
+              WHEN last_communication IS NULL OR $1 > last_communication THEN $1
+              ELSE last_communication
+            END,
+            updated_at = CURRENT_TIMESTAMP
         WHERE device_id = $2
       `;
-      await client.query(updateQuery, [reading.timestamp, reading.sensorId]);
+      await client.query(updateQuery, [normalizedTimestamp, reading.sensorId]);
     }
+  }
+
+  private normalizeDate(value: Date | string, fieldName: string): Date {
+    if (value instanceof Date) {
+      if (Number.isNaN(value.getTime())) {
+        throw new Error(`Invalid Date value for ${fieldName}`);
+      }
+      return value;
+    }
+
+    if (typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) {
+        throw new Error(`Empty date string for ${fieldName}`);
+      }
+      const parsed = new Date(trimmed);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new Error(`Invalid ISO date string for ${fieldName}`);
+      }
+      return parsed;
+    }
+
+    throw new Error(`Unsupported date input for ${fieldName}`);
+  }
+
+  private computeImplementationHours(recommendation: YieldOptimizationRecommendation): number {
+    const steps = recommendation.implementationSteps ?? [];
+    const totalMinutes = steps.reduce((total, step) => {
+      const mins = Number(step.estimatedTime);
+      return Number.isFinite(mins) && mins > 0 ? total + mins : total;
+    }, 0);
+
+    if (totalMinutes <= 0) {
+      return 0;
+    }
+    return Math.ceil(totalMinutes / 60);
+  }
+
+  private serializeCalibrationStatus(calibrationStatus: unknown): string {
+    if (typeof calibrationStatus === 'string' && calibrationStatus.trim()) {
+      return calibrationStatus.trim().slice(0, 20);
+    }
+    if (
+      calibrationStatus &&
+      typeof calibrationStatus === 'object' &&
+      'status' in calibrationStatus &&
+      typeof (calibrationStatus as { status?: unknown }).status === 'string'
+    ) {
+      return (calibrationStatus as { status: string }).status.trim().slice(0, 20) || 'CALIBRATED';
+    }
+    return 'CALIBRATED';
+  }
+
+  private parseJsonField<T = Record<string, unknown>>(raw: unknown, fallback: T): T {
+    if (raw === null || raw === undefined) {
+      return fallback;
+    }
+    if (typeof raw === 'object') {
+      return raw as T;
+    }
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return fallback;
+      }
+      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+        try {
+          return JSON.parse(trimmed) as T;
+        } catch {
+          return trimmed as unknown as T;
+        }
+      }
+      return trimmed as unknown as T;
+    }
+    return raw as T;
+  }
+
+  private parseNumeric(raw: unknown, fallback: number = 0): number {
+    if (raw === null || raw === undefined) {
+      return fallback;
+    }
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(parsed) ? parsed : fallback;
+  }
+
+  private parseOptionalNumeric(raw: unknown): number | undefined {
+    if (raw === null || raw === undefined) {
+      return undefined;
+    }
+    const parsed = typeof raw === 'number' ? raw : Number(raw);
+    return Number.isFinite(parsed) ? parsed : undefined;
   }
 
   private getErrorMessage(error: unknown): string {
@@ -479,78 +776,121 @@ export class IntelligenceRepository {
       farmId: row.farm_id,
       farmerId: row.farmer_id,
       location: {
-        latitude: parseFloat(row.location_latitude),
-        longitude: parseFloat(row.location_longitude),
-        altitude: row.location_altitude ? parseFloat(row.location_altitude) : undefined
+        latitude: this.parseNumeric(row.location_latitude),
+        longitude: this.parseNumeric(row.location_longitude),
+        altitude: this.parseOptionalNumeric(row.location_altitude),
       },
-      farmSize: parseFloat(row.farm_size_acres),
-      soilType: row.soil_type ? JSON.parse(row.soil_type) : {},
-      irrigationType: row.irrigation_type ? JSON.parse(row.irrigation_type) : {},
-      technologyLevel: row.technology_level ? JSON.parse(row.technology_level) : {},
+      farmSize: this.parseNumeric(row.farm_size_acres),
+      soilType: this.parseJsonField(row.soil_type, {}),
+      irrigationType: this.parseJsonField(row.irrigation_type, {}),
+      technologyLevel: this.parseJsonField(row.technology_level, {}),
       preferredLanguage: row.preferred_language,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at
+      createdAt: new Date(row.created_at),
+      updatedAt: new Date(row.updated_at),
     };
   }
 
   private mapRowToCropData(row: any): CropData {
     return {
       cropId: row.crop_id,
+      farmId: row.farm_id,
       cropType: row.crop_type,
       variety: row.variety,
-      plantingDate: row.planting_date,
-      expectedHarvestDate: row.expected_harvest_date,
+      plantingDate: new Date(row.planting_date),
+      expectedHarvestDate: row.expected_harvest_date
+        ? new Date(row.expected_harvest_date)
+        : new Date(row.planting_date),
       currentGrowthStage: row.current_growth_stage,
-      areaPlanted: parseFloat(row.area_planted_acres),
-      targetYield: parseFloat(row.target_yield_kg),
-      currentHealth: { score: row.current_health_score }
+      areaPlanted: this.parseNumeric(row.area_planted_acres),
+      targetYield: this.parseNumeric(row.target_yield_kg),
+      currentHealth: {
+        score: this.parseOptionalNumeric(row.current_health_score),
+      },
     };
   }
 
-  private mapRowToYieldForecast(row: any): YieldForecast {
+  private mapRowToYieldForecast(
+    row: any,
+    recommendations: YieldOptimizationRecommendation[] = []
+  ): YieldForecast {
+    const rawFactors = Array.isArray(row.influencing_factors) ? row.influencing_factors : [];
+    const influencingFactors = rawFactors.map((factor: any) => ({
+      factor: factor.factor,
+      impact: this.parseNumeric(factor.impact),
+      description: factor.description ?? '',
+      actionable: Boolean(factor.actionable),
+    }));
+
     return {
       cropId: row.crop_id,
-      forecastDate: row.forecast_date,
-      predictedYield: parseFloat(row.predicted_yield_kg),
-      confidenceLevel: parseFloat(row.confidence_level),
-      influencingFactors: row.influencing_factors || [],
+      forecastDate: new Date(row.forecast_date),
+      predictedYield: this.parseNumeric(row.predicted_yield_kg),
+      confidenceLevel: this.parseNumeric(row.confidence_level),
+      influencingFactors,
       scenarioAnalysis: [],
-      recommendations: []
+      recommendations,
     };
   }
 
   private mapRowToSensorReading(row: any): SensorReading {
+    const readings: SensorReading['readings'] = {};
+    const temperature = this.parseOptionalNumeric(row.temperature);
+    const humidity = this.parseOptionalNumeric(row.humidity);
+    const soilMoisture = this.parseOptionalNumeric(row.soil_moisture);
+    const soilPH = this.parseOptionalNumeric(row.soil_ph);
+    const lightIntensity = this.parseOptionalNumeric(row.light_intensity);
+    const windSpeed = this.parseOptionalNumeric(row.wind_speed);
+    const rainfall = this.parseOptionalNumeric(row.rainfall);
+
+    if (temperature !== undefined) readings.temperature = temperature;
+    if (humidity !== undefined) readings.humidity = humidity;
+    if (soilMoisture !== undefined) readings.soilMoisture = soilMoisture;
+    if (soilPH !== undefined) readings.soilPH = soilPH;
+    if (lightIntensity !== undefined) readings.lightIntensity = lightIntensity;
+    if (windSpeed !== undefined) readings.windSpeed = windSpeed;
+    if (rainfall !== undefined) readings.rainfall = rainfall;
+
     return {
       sensorId: row.device_id,
-      sensorType: 'SOIL_MOISTURE', // Default, should be from iot_devices table
-      location: { latitude: 0, longitude: 0 }, // Should be from iot_devices table
-      timestamp: row.timestamp,
-      readings: {
-        temperature: row.temperature,
-        humidity: row.humidity,
-        soilMoisture: row.soil_moisture,
-        soilPH: row.soil_ph,
-        lightIntensity: row.light_intensity,
-        windSpeed: row.wind_speed,
-        rainfall: row.rainfall
+      sensorType: row.device_type as SensorType,
+      location: {
+        latitude: this.parseNumeric(row.location_latitude),
+        longitude: this.parseNumeric(row.location_longitude),
       },
-      qualityScore: parseFloat(row.quality_score),
-      calibrationStatus: {}
+      timestamp: new Date(row.timestamp),
+      readings,
+      qualityScore: this.parseNumeric(row.quality_score),
+      calibrationStatus: row.calibration_status
+        ? ({ status: row.calibration_status } as SensorReading['calibrationStatus'])
+        : {},
     };
   }
 
   private mapRowToPerformanceMetrics(row: any): PerformanceMetrics {
-    return {
+    const result: PerformanceMetrics = {
       farmId: row.farm_id,
       period: {
-        startDate: row.period_start,
-        endDate: row.period_end
+        startDate: new Date(row.period_start),
+        endDate: new Date(row.period_end),
       },
-      yieldEfficiency: parseFloat(row.yield_efficiency),
-      costEfficiency: parseFloat(row.cost_efficiency),
-      resourceUtilization: parseFloat(row.resource_utilization),
-      sustainabilityScore: parseFloat(row.sustainability_score),
-      benchmarkComparison: {}
+      yieldEfficiency: this.parseNumeric(row.yield_efficiency),
+      costEfficiency: this.parseNumeric(row.cost_efficiency),
+      resourceUtilization: this.parseNumeric(row.resource_utilization),
+      sustainabilityScore: this.parseNumeric(row.sustainability_score),
+      benchmarkComparison: this.parseJsonField<BenchmarkComparison>(
+        row.benchmark_comparison,
+        {}
+      ),
     };
+
+    const totalYieldKg = this.parseOptionalNumeric(row.total_yield_kg);
+    const totalCost = this.parseOptionalNumeric(row.total_cost);
+    const totalRevenue = this.parseOptionalNumeric(row.total_revenue);
+
+    if (totalYieldKg !== undefined) result.totalYieldKg = totalYieldKg;
+    if (totalCost !== undefined) result.totalCost = totalCost;
+    if (totalRevenue !== undefined) result.totalRevenue = totalRevenue;
+
+    return result;
   }
 }

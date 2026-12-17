@@ -358,7 +358,7 @@ CREATE INDEX idx_performance_metrics_period ON performance_metrics(period_start,
 CREATE INDEX idx_prediction_results_farm_id ON prediction_results(farm_id);
 CREATE INDEX idx_prediction_results_type ON prediction_results(analysis_type);
 CREATE INDEX idx_prediction_results_generated ON prediction_results(generated_at);
-CREATE INDEX idx_prediction_results_valid ON prediction_results(valid_until) WHERE valid_until > CURRENT_TIMESTAMP;
+CREATE INDEX idx_prediction_results_valid ON prediction_results(valid_until);
 
 -- ============================================================================
 -- TRIGGERS FOR AUTOMATIC TIMESTAMP UPDATES

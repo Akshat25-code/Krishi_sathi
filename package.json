@@ -5,7 +5,7 @@
   "main": "dist/index.js",
   "scripts": {
     "dev": "nodemon src/index.ts",
-    "build": "tsc",
+    "build": "tsc && node -e \"const fs=require('fs'),path=require('path');const src=path.join('src','database','migrations'),dst=path.join('dist','database','migrations');if(!fs.existsSync(src))throw new Error('Missing migrations dir');fs.mkdirSync(dst,{recursive:true});for(const f of fs.readdirSync(src))if(f.endsWith('.sql'))fs.copyFileSync(path.join(src,f),path.join(dst,f));\"",
     "start": "node dist/index.js",
     "test": "jest",
     "test:watch": "jest --watch"

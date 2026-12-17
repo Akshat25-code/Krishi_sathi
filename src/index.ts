@@ -1,18 +1,22 @@
+import 'dotenv/config';
+import http from 'http';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import dotenv from 'dotenv';
-import { initializeDatabase, closeDatabaseConnections } from './config/database';
+import {
+  closeDatabaseConnections,
+  getDatabaseReadiness,
+  initializeDatabase,
+} from './config/database';
 import { testOpenAIConnection } from './config/openai';
 import { initializeIntelligenceServices } from './config/intelligence';
 import conversationRoutes from './routes/conversation';
 import intelligenceRoutes from './routes/intelligence';
 
-// Load environment variables
-dotenv.config();
-
 const app = express();
 const PORT = process.env.PORT || 3000;
+let server: http.Server | null = null;
+let isShuttingDown = false;
 
 // Middleware
 app.use(helmet());
@@ -26,11 +30,20 @@ app.use('/api/intelligence', intelligenceRoutes);
 
 // Health check endpoint
 app.get('/health', (req, res) => {
-  res.json({ 
-    status: 'OK', 
+  const readiness = getDatabaseReadiness();
+  const requireDatabase = process.env.REQUIRE_DATABASE !== 'false';
+  const isHealthy = readiness.postgres.connected && readiness.postgres.migrated;
+  const httpStatus = !requireDatabase || isHealthy ? 200 : 503;
+
+  res.status(httpStatus).json({
+    status: isHealthy ? (readiness.redis.connected ? 'OK' : 'DEGRADED') : 'UNAVAILABLE',
     message: 'AI Krishi Saathi API is running',
     timestamp: new Date().toISOString(),
-    version: '1.0.0'
+    version: '1.0.0',
+    dependencies: {
+      postgres: readiness.postgres,
+      redis: readiness.redis,
+    },
   });
 });
 
@@ -69,10 +82,25 @@ async function startServer() {
       console.warn('⚠️ OpenAI connection failed - some features may not work');
     }
     
-    // Initialize database connections
-    const dbConnected = await initializeDatabase();
-    if (!dbConnected) {
-      console.warn('⚠️ Database connection failed - using fallback mode');
+    // Initialize database connections and schema migrations
+    const dbInit = await initializeDatabase();
+    const requireDatabase = process.env.REQUIRE_DATABASE !== 'false';
+
+    if (!dbInit.postgresReady) {
+      if (requireDatabase) {
+        throw new Error(
+          `PostgreSQL readiness check failed: ${dbInit.readiness.postgres.error || 'unknown error'}`
+        );
+      }
+      console.warn(
+        `⚠️ PostgreSQL unavailable (REQUIRE_DATABASE=false fallback mode): ${dbInit.readiness.postgres.error || 'unknown error'}`
+      );
+    }
+
+    if (!dbInit.redisReady) {
+      console.warn(
+        `⚠️ Redis cache unavailable (${dbInit.readiness.redis.error || 'not connected'}) — continuing with PostgreSQL`
+      );
     }
     
     // Initialize Smart Farming Intelligence services
@@ -84,7 +112,7 @@ async function startServer() {
     }
     
     // Start server
-    app.listen(PORT, () => {
+    server = app.listen(PORT, () => {
       console.log(`🚀 Server running on port ${PORT}`);
       console.log(`🌍 Environment: ${process.env.NODE_ENV}`);
       console.log(`📡 API Base URL: http://localhost:${PORT}/api`);
@@ -92,21 +120,54 @@ async function startServer() {
     });
   } catch (error) {
     console.error('❌ Failed to start server:', error);
+    await closeDatabaseConnections();
     process.exit(1);
   }
 }
 
-// Graceful shutdown
-process.on('SIGTERM', async () => {
-  console.log('🛑 Received SIGTERM, shutting down gracefully...');
+async function shutdown(signal: string): Promise<void> {
+  if (isShuttingDown) {
+    return;
+  }
+  isShuttingDown = true;
+  console.log(`🛑 Received ${signal}, shutting down gracefully...`);
+
+  if (server) {
+    const activeServer = server;
+    await new Promise<void>((resolve) => {
+      const timeout = setTimeout(() => {
+        console.warn('⚠️ HTTP server close timed out, forcing connection termination');
+        if (typeof activeServer.closeAllConnections === 'function') {
+          activeServer.closeAllConnections();
+        }
+        resolve();
+      }, 5000);
+      timeout.unref();
+
+      activeServer.close((err) => {
+        clearTimeout(timeout);
+        if (err) {
+          console.error('❌ Error closing HTTP server:', err);
+        } else {
+          console.log('✅ HTTP server closed');
+        }
+        resolve();
+      });
+    });
+    server = null;
+  }
+
   await closeDatabaseConnections();
   process.exit(0);
+}
+
+// Graceful shutdown
+process.on('SIGTERM', () => {
+  void shutdown('SIGTERM');
 });
 
-process.on('SIGINT', async () => {
-  console.log('🛑 Received SIGINT, shutting down gracefully...');
-  await closeDatabaseConnections();
-  process.exit(0);
+process.on('SIGINT', () => {
+  void shutdown('SIGINT');
 });
 
 // Start the server

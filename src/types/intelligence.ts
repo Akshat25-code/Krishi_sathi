@@ -50,6 +50,7 @@ export interface FarmProfile {
 
 export interface CropData {
     cropId: string;
+    farmId?: string;
     cropType: CropType;
     variety: string;
     plantingDate: Date;
@@ -167,6 +168,7 @@ export interface ResourceConstraints {
 
 export interface SensorReading {
     sensorId: string;
+    farmId?: string;
     sensorType: SensorType;
     location: GeoLocation;
     timestamp: Date;
@@ -209,6 +211,9 @@ export interface PerformanceMetrics {
     costEfficiency: number;
     resourceUtilization: number;
     sustainabilityScore: number;
+    totalYieldKg?: number;
+    totalCost?: number;
+    totalRevenue?: number;
     benchmarkComparison: BenchmarkComparison;
 }
 
@@ -351,9 +356,17 @@ export interface PracticeRecord { }
 export interface PriceData { }
 export interface PriceForecast { }
 export interface MarketTrend { }
-export interface SoilType { }
-export interface IrrigationType { }
-export interface TechnologyLevel { }
+export type JsonFieldValue =
+  | Record<string, unknown>
+  | unknown[]
+  | string
+  | number
+  | boolean
+  | null;
+
+export type SoilType = JsonFieldValue;
+export type IrrigationType = JsonFieldValue;
+export type TechnologyLevel = JsonFieldValue;
 export interface CropHealthStatus { }
 export interface RiskLevel { }
 export interface ImpactAssessment { }

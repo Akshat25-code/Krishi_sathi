@@ -41,9 +41,18 @@ export const farmProfileSchema = Joi.object({
   farmerId: Joi.string().alphanum().min(3).max(255).required(),
   location: locationSchema.required(),
   farmSize: Joi.number().min(0.1).max(10000).required(), // 0.1 to 10,000 acres
-  soilType: Joi.object().optional(),
-  irrigationType: Joi.object().optional(),
-  technologyLevel: Joi.object().optional(),
+  soilType: Joi.alternatives()
+    .try(Joi.object(), Joi.array(), Joi.string().allow(''), Joi.number(), Joi.boolean())
+    .allow(null)
+    .optional(),
+  irrigationType: Joi.alternatives()
+    .try(Joi.object(), Joi.array(), Joi.string().allow(''), Joi.number(), Joi.boolean())
+    .allow(null)
+    .optional(),
+  technologyLevel: Joi.alternatives()
+    .try(Joi.object(), Joi.array(), Joi.string().allow(''), Joi.number(), Joi.boolean())
+    .allow(null)
+    .optional(),
   preferredLanguage: Joi.string().valid('hi', 'en', 'ta', 'te', 'mr', 'bn', 'kn', 'gu', 'pa').default('hi'),
   createdAt: Joi.date().optional(),
   updatedAt: Joi.date().optional()
