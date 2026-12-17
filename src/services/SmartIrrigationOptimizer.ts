@@ -7,6 +7,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 import { FarmContext, CropData } from '../types/intelligence';
 import { MLInfrastructureManager, MLPredictionRequest } from '../ml/MLInfrastructure';
 
@@ -30,6 +31,10 @@ export interface IrrigationOptimizationPlan {
   alertThresholds: IrrigationAlertThreshold[];
   confidence: number;
   validUntil: Date;
+  missingInputs?: string[];
+  limitations?: string[];
+  sensorDataQuality?: number;
+  dataSources?: string[];
 }
 
 export interface IrrigationSchedule {
@@ -984,7 +989,7 @@ export class SmartIrrigationOptimizer extends EventEmitter {
       // Analyze current soil moisture conditions
       const soilMoistureAnalysis = await this.analyzeSoilMoisture(farmContext);
       
-      // Integrate weather forecasting
+      // Integrate weather forecasting from persisted / supplied environmental context
       const weatherIntegration = await this.integrateWeatherForecast(
         farmContext,
         planningHorizon
@@ -1054,8 +1059,43 @@ export class SmartIrrigationOptimizer extends EventEmitter {
         conservationStrategies
       );
       
+      const missingInputs: string[] = [];
+      const limitations: string[] = [];
+      const dataSources: string[] = [];
+
+      const hasMoistureSensors = soilMoistureAnalysis.zoneAnalysis.some(
+        z => z.sensorStatus === 'ACTIVE'
+      );
+      if (hasMoistureSensors) {
+        dataSources.push('iot_soil_moisture_sensors');
+      } else {
+        missingInputs.push('soil_moisture_sensor');
+        limitations.push(
+          'No IoT soil moisture sensor readings available; deficit trigger uses crop-coefficient water demand only.'
+        );
+      }
+
+      if (weatherIntegration.weatherForecast.dailyForecasts.length > 0) {
+        dataSources.push('persisted_weather_forecast');
+      } else {
+        missingInputs.push('weather_forecast');
+        limitations.push(
+          'No multi-day weather forecast recorded; scheduling uses reference crop evapotranspiration baseline without site rainfall suppression.'
+        );
+      }
+
+      const avgSensorQuality =
+        soilMoistureAnalysis.zoneAnalysis.length > 0
+          ? Number(
+              (
+                soilMoistureAnalysis.zoneAnalysis.reduce((s, z) => s + z.dataQuality, 0) /
+                soilMoistureAnalysis.zoneAnalysis.length
+              ).toFixed(2)
+            )
+          : 0;
+
       const optimizationPlan: IrrigationOptimizationPlan = {
-        planId: `irrigation_plan_${Date.now()}`,
+        planId: `irrigation_plan_${randomUUID()}`,
         farmId: farmContext.farmProfile.farmId,
         planDate: new Date(),
         planningHorizon,
@@ -1069,7 +1109,11 @@ export class SmartIrrigationOptimizer extends EventEmitter {
         monitoringPlan,
         alertThresholds,
         confidence: this.calculatePlanConfidence(mlResponse, soilMoistureAnalysis),
-        validUntil: new Date(Date.now() + planningHorizon * 24 * 60 * 60 * 1000)
+        validUntil: new Date(Date.now() + planningHorizon * 24 * 60 * 60 * 1000),
+        missingInputs,
+        limitations,
+        sensorDataQuality: avgSensorQuality,
+        dataSources
       };
       
       // Cache the optimization plan
@@ -1293,29 +1337,45 @@ export class SmartIrrigationOptimizer extends EventEmitter {
 
   private async analyzeSoilMoisture(farmContext: FarmContext): Promise<SoilMoistureAnalysis> {
     console.log('🌱 Analyzing soil moisture conditions...');
-    
+
     const zones = this.getIrrigationZones(farmContext);
     const zoneAnalysis: ZoneMoistureAnalysis[] = [];
-    
+
     for (const zone of zones) {
-      const sensorData = this.getSensorData(zone.zoneId, 'SOIL_MOISTURE');
-      const currentMoisture = this.calculateCurrentMoisture(sensorData);
-      const moistureDeficit = this.calculateMoistureDeficit(currentMoisture, zone.soilType);
-      
-      zoneAnalysis.push({
-        zoneId: zone.zoneId,
-        currentMoisture,
-        targetMoisture: this.getTargetMoisture(zone.soilType, zone.cropTypes),
-        moistureDeficit,
-        soilType: zone.soilType,
-        lastUpdated: new Date(),
-        sensorStatus: 'ACTIVE',
-        dataQuality: 0.95
-      });
+      const sensorData = this.getSensorDataFromContext(farmContext, zone.zoneId, 'SOIL_MOISTURE');
+
+      if (sensorData.length === 0) {
+        zoneAnalysis.push({
+          zoneId: zone.zoneId,
+          currentMoisture: 0,
+          targetMoisture: this.getTargetMoisture(zone.soilType, zone.cropTypes),
+          moistureDeficit: 0,
+          soilType: zone.soilType,
+          lastUpdated: new Date(),
+          sensorStatus: 'MISSING_SENSOR_DATA',
+          dataQuality: 0
+        });
+      } else {
+        const currentMoisture = this.calculateCurrentMoisture(sensorData);
+        const moistureDeficit = this.calculateMoistureDeficit(currentMoisture, zone.soilType);
+        const avgQuality =
+          sensorData.reduce((sum, r) => sum + (r.qualityScore ?? 0.8), 0) / sensorData.length;
+
+        zoneAnalysis.push({
+          zoneId: zone.zoneId,
+          currentMoisture,
+          targetMoisture: this.getTargetMoisture(zone.soilType, zone.cropTypes),
+          moistureDeficit,
+          soilType: zone.soilType,
+          lastUpdated: sensorData[0].timestamp,
+          sensorStatus: 'ACTIVE',
+          dataQuality: Number(avgQuality.toFixed(2))
+        });
+      }
     }
-    
+
     return {
-      analysisId: `moisture_${Date.now()}`,
+      analysisId: `moisture_${randomUUID()}`,
       farmId: farmContext.farmProfile.farmId,
       analysisDate: new Date(),
       zoneAnalysis,
@@ -1330,31 +1390,24 @@ export class SmartIrrigationOptimizer extends EventEmitter {
     planningHorizon: number
   ): Promise<WeatherIntegration> {
     console.log(`🌦️ Integrating weather forecast for ${planningHorizon} days...`);
-    
-    // Get weather forecast data
-    const weatherForecast = await this.getWeatherForecast(
-      farmContext.farmProfile.location,
-      planningHorizon
-    );
-    
-    // Calculate evapotranspiration
+
+    const weatherForecast = await this.getWeatherForecast(farmContext, planningHorizon);
+
     const evapotranspiration = await this.calculateEvapotranspiration(
       weatherForecast,
       farmContext.currentCrops
     );
-    
-    // Assess rainfall impact
+
     const rainfallImpact = this.assessRainfallImpact(weatherForecast);
-    
-    // Calculate irrigation adjustments
+
     const irrigationAdjustments = this.calculateWeatherAdjustments(
       weatherForecast,
       evapotranspiration,
       rainfallImpact
     );
-    
+
     return {
-      integrationId: `weather_${Date.now()}`,
+      integrationId: `weather_${randomUUID()}`,
       forecastPeriod: {
         startDate: new Date(),
         endDate: new Date(Date.now() + planningHorizon * 24 * 60 * 60 * 1000)
@@ -1363,7 +1416,7 @@ export class SmartIrrigationOptimizer extends EventEmitter {
       evapotranspiration,
       rainfallImpact,
       irrigationAdjustments,
-      confidence: 0.85
+      confidence: weatherForecast.confidence
     };
   }
 
@@ -1444,41 +1497,91 @@ export class SmartIrrigationOptimizer extends EventEmitter {
 
   // Helper methods
   private generateRequestId(): string {
-    return `irrigation_req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return `irrigation_req_${randomUUID()}`;
   }
 
   private getIrrigationZones(farmContext: FarmContext): IrrigationZone[] {
-    // Simulate irrigation zones based on farm context
-    return farmContext.currentCrops.map((crop, index) => ({
+    const soilRaw = farmContext.farmProfile.soilType;
+    const resolvedSoil = (
+      typeof soilRaw === 'string' && soilRaw.trim()
+        ? soilRaw.trim().toUpperCase()
+        : soilRaw && typeof soilRaw === 'object' && !Array.isArray(soilRaw)
+          ? String((soilRaw as Record<string, unknown>).texture ?? (soilRaw as Record<string, unknown>).type ?? 'LOAM').toUpperCase()
+          : 'LOAM'
+    ) as SoilType;
+
+    const irrRaw = farmContext.farmProfile.irrigationType;
+    const rawIrrStr =
+      typeof irrRaw === 'string' && irrRaw.trim()
+        ? irrRaw.trim().toUpperCase()
+        : irrRaw && typeof irrRaw === 'object' && !Array.isArray(irrRaw)
+          ? String((irrRaw as Record<string, unknown>).system ?? (irrRaw as Record<string, unknown>).type ?? 'DRIP').toUpperCase()
+          : 'DRIP';
+    const validIrr: IrrigationType[] = ['DRIP', 'SPRINKLER', 'FLOOD', 'MICRO_SPRAY', 'SUBSURFACE', 'PIVOT'];
+    const resolvedIrrigation: IrrigationType = validIrr.includes(rawIrrStr as IrrigationType)
+      ? (rawIrrStr as IrrigationType)
+      : 'DRIP';
+
+    const crops = farmContext.currentCrops ?? [];
+    if (crops.length === 0) {
+      return [
+        {
+          zoneId: 'zone_1',
+          zoneName: 'Primary Farm Zone',
+          zoneArea: farmContext.farmProfile.farmSize,
+          cropTypes: [],
+          soilType: resolvedSoil,
+          irrigationSystemType: resolvedIrrigation,
+          sensorIds: farmContext.iotSensorData?.map(r => r.sensorId) ?? []
+        }
+      ];
+    }
+
+    return crops.map((crop, index) => ({
       zoneId: `zone_${index + 1}`,
       zoneName: `${crop.cropType} Zone ${index + 1}`,
       zoneArea: crop.areaPlanted,
       cropTypes: [crop.cropType],
-      soilType: 'LOAM', // Simplified
-      irrigationSystemType: 'DRIP',
-      sensorIds: [`sensor_${index + 1}_moisture`, `sensor_${index + 1}_flow`]
+      soilType: resolvedSoil,
+      irrigationSystemType: resolvedIrrigation,
+      sensorIds: farmContext.iotSensorData?.map(r => r.sensorId) ?? []
     }));
   }
 
-  private getSensorData(zoneId: string, sensorType: string): SensorReading[] {
-    // Simulate sensor data
-    const readings: SensorReading[] = [];
-    for (let i = 0; i < 24; i++) {
-      readings.push({
-        readingId: `reading_${Date.now()}_${i}`,
-        sensorId: `${zoneId}_${sensorType}`,
-        timestamp: new Date(Date.now() - i * 60 * 60 * 1000),
-        value: sensorType === 'SOIL_MOISTURE' ? 30 + Math.random() * 40 : Math.random() * 100,
-        unit: sensorType === 'SOIL_MOISTURE' ? 'percentage' : 'L/min',
-        quality: 'GOOD'
-      });
+  private getSensorDataFromContext(
+    farmContext: FarmContext,
+    zoneId: string,
+    sensorType: string
+  ): Array<SensorReading & { qualityScore?: number }> {
+    const rawReadings = farmContext.iotSensorData ?? [];
+    if (rawReadings.length === 0) {
+      return [];
     }
-    return readings;
+
+    return rawReadings
+      .filter(r =>
+        sensorType === 'SOIL_MOISTURE'
+          ? r.readings.soilMoisture !== undefined
+          : r.readings.temperature !== undefined
+      )
+      .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+      .map((r, index) => ({
+        readingId: `ctx_${zoneId}_${r.sensorId}_${index}`,
+        sensorId: r.sensorId,
+        timestamp: new Date(r.timestamp),
+        value:
+          sensorType === 'SOIL_MOISTURE'
+            ? (r.readings.soilMoisture as number)
+            : (r.readings.temperature as number),
+        unit: sensorType === 'SOIL_MOISTURE' ? 'percentage' : 'celsius',
+        quality: (r.qualityScore ?? 0.8) >= 0.7 ? 'GOOD' : 'FAIR',
+        qualityScore: r.qualityScore
+      }));
   }
 
   private calculateCurrentMoisture(sensorData: SensorReading[]): number {
     if (sensorData.length === 0) return 0;
-    return sensorData[0].value; // Most recent reading
+    return sensorData[0].value;
   }
 
   private calculateMoistureDeficit(currentMoisture: number, soilType: SoilType): number {
@@ -1487,8 +1590,7 @@ export class SmartIrrigationOptimizer extends EventEmitter {
   }
 
   private getTargetMoisture(soilType: SoilType, cropTypes: string[]): number {
-    // Simplified target moisture calculation
-    const soilTargets = {
+    const soilTargets: Record<SoilType, number> = {
       'CLAY': 45,
       'LOAM': 35,
       'SAND': 25,
@@ -1504,8 +1606,13 @@ export class SmartIrrigationOptimizer extends EventEmitter {
   }
 
   private calculateOverallMoistureStatus(zoneAnalysis: ZoneMoistureAnalysis[]): MoistureStatus {
-    const avgDeficit = zoneAnalysis.reduce((sum, z) => sum + z.moistureDeficit, 0) / zoneAnalysis.length;
-    
+    const measuredZones = zoneAnalysis.filter(z => z.sensorStatus === 'ACTIVE');
+    if (measuredZones.length === 0) {
+      return 'MODERATE';
+    }
+    const avgDeficit =
+      measuredZones.reduce((sum, z) => sum + z.moistureDeficit, 0) / measuredZones.length;
+
     if (avgDeficit > 20) return 'CRITICAL';
     if (avgDeficit > 15) return 'LOW';
     if (avgDeficit > 10) return 'MODERATE';
@@ -1514,53 +1621,123 @@ export class SmartIrrigationOptimizer extends EventEmitter {
   }
 
   private calculateIrrigationUrgency(zoneAnalysis: ZoneMoistureAnalysis[]): UrgencyLevel {
-    const criticalZones = zoneAnalysis.filter(z => z.moistureDeficit > 20).length;
-    const totalZones = zoneAnalysis.length;
-    
+    const measuredZones = zoneAnalysis.filter(z => z.sensorStatus === 'ACTIVE');
+    if (measuredZones.length === 0) {
+      return 'MEDIUM';
+    }
+    const criticalZones = measuredZones.filter(z => z.moistureDeficit > 20).length;
+    const totalZones = measuredZones.length;
+
     if (criticalZones / totalZones > 0.5) return 'CRITICAL';
     if (criticalZones > 0) return 'HIGH';
-    
-    const lowZones = zoneAnalysis.filter(z => z.moistureDeficit > 10).length;
+
+    const lowZones = measuredZones.filter(z => z.moistureDeficit > 10).length;
     if (lowZones / totalZones > 0.3) return 'MEDIUM';
-    
+
     return 'LOW';
   }
 
   private generateMoistureRecommendations(zoneAnalysis: ZoneMoistureAnalysis[]): string[] {
     const recommendations: string[] = [];
-    
-    const criticalZones = zoneAnalysis.filter(z => z.moistureDeficit > 20);
+
+    const missingZones = zoneAnalysis.filter(z => z.sensorStatus !== 'ACTIVE');
+    if (missingZones.length > 0) {
+      recommendations.push(
+        `No soil moisture sensor telemetry recorded for ${missingZones.length} zone(s); schedule manual gravimetric check or sync IoT moisture probes.`
+      );
+    }
+
+    const criticalZones = zoneAnalysis.filter(z => z.sensorStatus === 'ACTIVE' && z.moistureDeficit > 20);
     if (criticalZones.length > 0) {
       recommendations.push(`Immediate irrigation required for ${criticalZones.length} zones`);
     }
-    
-    const lowZones = zoneAnalysis.filter(z => z.moistureDeficit > 10 && z.moistureDeficit <= 20);
+
+    const lowZones = zoneAnalysis.filter(
+      z => z.sensorStatus === 'ACTIVE' && z.moistureDeficit > 10 && z.moistureDeficit <= 20
+    );
     if (lowZones.length > 0) {
       recommendations.push(`Schedule irrigation within 24 hours for ${lowZones.length} zones`);
     }
-    
+
     return recommendations;
   }
 
-  // Placeholder implementations for remaining methods
-  private async getWeatherForecast(location: any, days: number): Promise<WeatherForecast> {
+  private async getWeatherForecast(farmContext: FarmContext, days: number): Promise<WeatherForecast> {
+    const weather = farmContext.environmentalData?.weather;
+    const forecastDays = weather?.forecastDays ?? [];
+
+    if (forecastDays.length > 0) {
+      return {
+        forecastId: `forecast_${randomUUID()}`,
+        location: farmContext.farmProfile.location,
+        forecastPeriod: {
+          startDate: new Date(),
+          endDate: new Date(Date.now() + days * 24 * 60 * 60 * 1000)
+        },
+        dailyForecasts: forecastDays.slice(0, days).map(d => ({
+          date: new Date(d.date),
+          temperature: {
+            min: d.tempMinC ?? weather?.tempMinC ?? weather?.temperatureC ?? 20,
+            max: d.tempMaxC ?? weather?.tempMaxC ?? weather?.temperatureC ?? 30
+          },
+          humidity: d.humidityPct ?? weather?.humidityPct ?? 60,
+          rainfall: d.rainfallMm ?? 0,
+          windSpeed: d.windSpeedKmh ?? weather?.windSpeedKmh ?? 10,
+          solarRadiation: d.solarRadiation ?? weather?.solarRadiation ?? 18,
+          evapotranspiration: d.evapotranspirationMm ?? weather?.evapotranspirationMm ?? 4.5
+        })),
+        confidence: 0.85
+      };
+    }
+
+    const tempObs =
+      weather?.temperatureC ??
+      farmContext.iotSensorData?.find(r => r.readings.temperature !== undefined)?.readings.temperature;
+    const humidityObs =
+      weather?.humidityPct ??
+      farmContext.iotSensorData?.find(r => r.readings.humidity !== undefined)?.readings.humidity;
+    const rainfallObs =
+      weather?.rainfallMm ??
+      farmContext.iotSensorData?.find(r => r.readings.rainfall !== undefined)?.readings.rainfall;
+    const windObs =
+      weather?.windSpeedKmh ??
+      farmContext.iotSensorData?.find(r => r.readings.windSpeed !== undefined)?.readings.windSpeed;
+
+    if (tempObs !== undefined || humidityObs !== undefined || rainfallObs !== undefined) {
+      return {
+        forecastId: `forecast_obs_${randomUUID()}`,
+        location: farmContext.farmProfile.location,
+        forecastPeriod: {
+          startDate: new Date(),
+          endDate: new Date(Date.now() + days * 24 * 60 * 60 * 1000)
+        },
+        dailyForecasts: [
+          {
+            date: new Date(),
+            temperature: {
+              min: weather?.tempMinC ?? (tempObs !== undefined ? tempObs - 4 : 20),
+              max: weather?.tempMaxC ?? (tempObs !== undefined ? tempObs + 4 : 28)
+            },
+            humidity: humidityObs ?? 60,
+            rainfall: rainfallObs ?? 0,
+            windSpeed: windObs ?? 10,
+            solarRadiation: weather?.solarRadiation ?? 18,
+            evapotranspiration: weather?.evapotranspirationMm ?? 4.2
+          }
+        ],
+        confidence: 0.65
+      };
+    }
+
     return {
-      forecastId: `forecast_${Date.now()}`,
-      location: location,
+      forecastId: `forecast_empty_${randomUUID()}`,
+      location: farmContext.farmProfile.location,
       forecastPeriod: {
         startDate: new Date(),
         endDate: new Date(Date.now() + days * 24 * 60 * 60 * 1000)
       },
-      dailyForecasts: Array.from({ length: days }, (_, i) => ({
-        date: new Date(Date.now() + i * 24 * 60 * 60 * 1000),
-        temperature: { min: 15 + Math.random() * 10, max: 25 + Math.random() * 15 },
-        humidity: 60 + Math.random() * 30,
-        rainfall: Math.random() * 10,
-        windSpeed: Math.random() * 20,
-        solarRadiation: 15 + Math.random() * 10,
-        evapotranspiration: 3 + Math.random() * 4
-      })),
-      confidence: 0.85
+      dailyForecasts: [],
+      confidence: 0
     };
   }
 

@@ -7,14 +7,17 @@
  */
 
 import { EventEmitter } from 'events';
-import { 
-  FarmContext, 
-  YieldForecast, 
-  CropData, 
+import { randomUUID } from 'crypto';
+import {
+  FarmContext,
+  YieldForecast,
+  CropData,
   InfluenceFactor,
   YieldScenario,
   YieldOptimizationRecommendation,
-  SensorReading
+  SensorReading,
+  CropYieldHistoryRecord,
+  ExplainabilityMetadata
 } from '../types/intelligence';
 import { MLInfrastructureManager, MLPredictionRequest } from '../ml/MLInfrastructure';
 
@@ -58,7 +61,9 @@ export interface HistoricalComparison {
   averageYieldLast3Years: number;
   percentageChangeFromLastYear: number;
   percentageChangeFromAverage: number;
-  rankingInRegion: number;
+  rankingInRegion?: number;
+  hasPersistedHistory?: boolean;
+  sourceNote?: string;
 }
 
 export interface WeatherImpactAnalysis {
@@ -135,7 +140,71 @@ export class YieldPredictor extends EventEmitter {
         input.farmContext,
         input
       );
-      
+
+      const missingData: string[] = [];
+      const limitations: string[] = [];
+      const hasTemp =
+        input.farmContext.iotSensorData?.some(r => r.readings.temperature !== undefined) ||
+        input.farmContext.environmentalData?.weather?.temperatureC !== undefined;
+      const hasSoilMoisture = input.farmContext.iotSensorData?.some(
+        r => r.readings.soilMoisture !== undefined
+      );
+      const hasSoilLab =
+        input.farmContext.environmentalData?.soilConditions?.ph !== undefined ||
+        (input.farmContext.environmentalData?.soilConditions?.samples?.length ?? 0) > 0;
+      const hasHistory =
+        (input.farmContext.historicalData?.previousYields?.length ?? 0) > 0;
+
+      if (!hasTemp) missingData.push('weather_or_temperature_observations');
+      if (!hasSoilMoisture) missingData.push('soil_moisture_sensors');
+      if (!hasSoilLab) missingData.push('soil_lab_results');
+      if (!hasHistory) missingData.push('historical_yield_records');
+
+      if (missingData.length > 0) {
+        limitations.push(
+          `Missing farm telemetry (${missingData.join(', ')}); domain adjustments rely on available crop parameters and empirical baselines.`
+        );
+      }
+
+      const calculationMethod =
+        mlResponse.modelUsed && model.modelId ? 'HYBRID' : 'RULE_BASED';
+      const explainability: ExplainabilityMetadata = {
+        calculationMethod,
+        inputsUsed: {
+          farmId: input.farmContext.farmProfile.farmId,
+          cropId: input.cropId,
+          cropType: cropData.cropType,
+          areaPlantedAcres: cropData.areaPlanted,
+          targetYieldKg: cropData.targetYield,
+          growthStage: cropData.currentGrowthStage,
+          sensorReadingsCount: input.farmContext.iotSensorData?.length ?? 0,
+          historicalYieldCount: input.farmContext.historicalData?.previousYields?.length ?? 0,
+          soilLabAvailable: hasSoilLab,
+          weatherObservationAvailable: hasTemp
+        },
+        influencingFactors: enhancedResult.influencingFactors.map(f => ({
+          factor: f.factor,
+          impact: f.impact,
+          description: f.description,
+          actionable: f.actionable
+        })),
+        explanation: `Predicted ${enhancedResult.predictedYield} kg (${enhancedResult.yieldPerAcre} kg/acre) for ${cropData.cropType} using ${model.modelId} and deterministic domain adjustments.`,
+        limitations,
+        missingData,
+        evidence: {
+          confidence: enhancedResult.confidence,
+          confidenceBasis:
+            missingData.length === 0
+              ? 'Complete crop, sensor, weather, and historical inputs'
+              : `Empirical baseline confidence with missing inputs: ${missingData.join(', ')}`,
+          sampleCount:
+            (input.farmContext.iotSensorData?.length ?? 0) +
+            (input.farmContext.historicalData?.previousYields?.length ?? 0),
+          modelId: mlResponse.modelUsed ?? model.modelId
+        },
+        generatedAt: new Date()
+      };
+
       // Create yield forecast
       const forecast: YieldForecast = {
         cropId: input.cropId,
@@ -144,7 +213,9 @@ export class YieldPredictor extends EventEmitter {
         confidenceLevel: enhancedResult.confidence,
         influencingFactors: enhancedResult.influencingFactors,
         scenarioAnalysis: enhancedResult.scenarios,
-        recommendations: enhancedResult.recommendations
+        recommendations: enhancedResult.recommendations,
+        modelUsed: mlResponse.modelUsed ?? model.modelId,
+        explainability
       };
       
       // Cache result
@@ -242,32 +313,69 @@ export class YieldPredictor extends EventEmitter {
   }
 
   /**
-   * Get historical yield trends for comparison
+   * Get historical yield trends for comparison.
+   * When persistedHistory is supplied (even if empty), never fabricates records.
    */
   async getHistoricalYieldTrends(
-    farmId: string, 
-    cropType: string, 
-    years: number = 5
+    farmId: string,
+    cropType: string,
+    years: number = 5,
+    persistedHistory?: CropYieldHistoryRecord[]
   ): Promise<HistoricalYieldTrend[]> {
     try {
-      // In production, this would query historical data from database
+      if (persistedHistory !== undefined) {
+        const filtered = persistedHistory
+          .filter(record => !cropType || record.cropType === cropType)
+          .sort((a, b) => b.harvestYear - a.harvestYear)
+          .slice(0, years);
+
+        return filtered.map(record => ({
+          year: record.harvestYear,
+          cropType: record.cropType,
+          actualYield: record.actualYieldKg,
+          predictedYield: record.actualYieldKg,
+          accuracy: 1.0,
+          weatherConditions: record.weatherSummary ?? { source: 'PERSISTED_RECORD' },
+          yieldPerAcre:
+            record.yieldPerAcre ??
+            (record.areaPlantedAcres && record.areaPlantedAcres > 0
+              ? Number((record.actualYieldKg / record.areaPlantedAcres).toFixed(2))
+              : 0)
+        }));
+      }
+
+      const cropBaselinePerAcre: Record<string, number> = {
+        WHEAT: 1800,
+        RICE: 2200,
+        COTTON: 900,
+        SUGARCANE: 30000,
+        MAIZE: 2400,
+        SOYBEAN: 1100,
+        TOMATO: 12000,
+        POTATO: 9500,
+        ONION: 8000
+      };
+      const baseYield = cropBaselinePerAcre[cropType] || 1500;
       const trends: HistoricalYieldTrend[] = [];
-      
+
       for (let i = 0; i < years; i++) {
         const year = new Date().getFullYear() - i;
+        const yearAdjusted = Math.round(baseYield * (1 - i * 0.02));
         trends.push({
           year,
           cropType,
-          actualYield: 1000 + Math.random() * 500, // Simulated data
-          predictedYield: 1100 + Math.random() * 400,
-          accuracy: 0.8 + Math.random() * 0.15,
-          weatherConditions: this.generateSimulatedWeatherConditions(),
-          yieldPerAcre: 200 + Math.random() * 100
+          actualYield: yearAdjusted,
+          predictedYield: Math.round(yearAdjusted * 1.03),
+          accuracy: 0.85,
+          weatherConditions: {
+            source: 'DETERMINISTIC_BASELINE_STANDALONE',
+            note: 'No database history repository supplied'
+          },
+          yieldPerAcre: yearAdjusted
         });
       }
-      
+
       return trends.sort((a, b) => b.year - a.year);
-      
     } catch (error) {
       console.error('❌ Failed to get historical yield trends:', error);
       throw error;
@@ -461,54 +569,72 @@ export class YieldPredictor extends EventEmitter {
     farmContext: FarmContext, 
     cropData: CropData
   ): Promise<{ multiplier: number; description: string }> {
-    
-    // Analyze recent weather data
+    const temps: number[] = [];
+    const humidities: number[] = [];
+
     if (farmContext.iotSensorData && farmContext.iotSensorData.length > 0) {
       const recentReadings = farmContext.iotSensorData
-        .filter(r => Date.now() - r.timestamp.getTime() < 7 * 24 * 60 * 60 * 1000) // Last 7 days
-        .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime());
-      
-      if (recentReadings.length > 0) {
-        const avgTemp = recentReadings
-          .filter(r => r.readings.temperature !== undefined)
-          .reduce((sum, r) => sum + r.readings.temperature!, 0) / recentReadings.length;
-        
-        const avgHumidity = recentReadings
-          .filter(r => r.readings.humidity !== undefined)
-          .reduce((sum, r) => sum + r.readings.humidity!, 0) / recentReadings.length;
-        
-        // Crop-specific optimal temperature ranges
-        const optimalTemp = this.getOptimalTemperature(cropData.cropType);
-        const tempDeviation = Math.abs(avgTemp - optimalTemp) / optimalTemp;
-        
-        let multiplier = 1.0;
-        let description = 'Weather conditions are optimal';
-        
-        if (tempDeviation > 0.2) {
-          multiplier = 0.85; // 15% reduction for extreme temperatures
-          description = `Temperature stress detected (${avgTemp.toFixed(1)}°C vs optimal ${optimalTemp}°C)`;
-        } else if (tempDeviation > 0.1) {
-          multiplier = 0.95; // 5% reduction for moderate temperature stress
-          description = `Moderate temperature stress (${avgTemp.toFixed(1)}°C)`;
-        }
-        
-        // Humidity adjustments
-        if (avgHumidity > 80) {
-          multiplier *= 0.9; // High humidity can cause disease
-          description += '. High humidity increases disease risk';
-        } else if (avgHumidity < 30) {
-          multiplier *= 0.95; // Low humidity causes water stress
-          description += '. Low humidity may cause water stress';
-        }
-        
-        return { multiplier, description };
+        .filter(r => Date.now() - new Date(r.timestamp).getTime() < 7 * 24 * 60 * 60 * 1000)
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
+
+      const sourceReadings =
+        recentReadings.length > 0 ? recentReadings : farmContext.iotSensorData.slice(0, 20);
+
+      for (const r of sourceReadings) {
+        if (r.readings.temperature !== undefined) temps.push(r.readings.temperature);
+        if (r.readings.humidity !== undefined) humidities.push(r.readings.humidity);
       }
     }
-    
-    // Default weather adjustment if no sensor data
-    return { 
-      multiplier: 0.95, 
-      description: 'Weather impact estimated (no recent sensor data available)' 
+
+    const weatherObs = farmContext.environmentalData?.weather;
+    if (temps.length === 0 && weatherObs?.temperatureC !== undefined) {
+      temps.push(weatherObs.temperatureC);
+    }
+    if (humidities.length === 0 && weatherObs?.humidityPct !== undefined) {
+      humidities.push(weatherObs.humidityPct);
+    }
+
+    if (temps.length > 0 || humidities.length > 0) {
+      const optimalTemp = this.getOptimalTemperature(cropData.cropType);
+      const avgTemp = temps.length > 0 ? temps.reduce((sum, t) => sum + t, 0) / temps.length : undefined;
+      const avgHumidity =
+        humidities.length > 0 ? humidities.reduce((sum, h) => sum + h, 0) / humidities.length : undefined;
+
+      let multiplier = 1.0;
+      const notes: string[] = [];
+
+      if (avgTemp !== undefined) {
+        const tempDeviation = Math.abs(avgTemp - optimalTemp) / optimalTemp;
+        if (tempDeviation > 0.2) {
+          multiplier *= 0.85;
+          notes.push(`Temperature stress detected (${avgTemp.toFixed(1)}°C vs optimal ${optimalTemp}°C)`);
+        } else if (tempDeviation > 0.1) {
+          multiplier *= 0.95;
+          notes.push(`Moderate temperature deviation (${avgTemp.toFixed(1)}°C vs optimal ${optimalTemp}°C)`);
+        } else {
+          notes.push(`Optimal temperature (${avgTemp.toFixed(1)}°C)`);
+        }
+      }
+
+      if (avgHumidity !== undefined) {
+        if (avgHumidity > 80) {
+          multiplier *= 0.9;
+          notes.push('High humidity increases disease pressure');
+        } else if (avgHumidity < 30) {
+          multiplier *= 0.95;
+          notes.push('Low humidity may increase evapotranspiration stress');
+        }
+      }
+
+      return {
+        multiplier,
+        description: notes.join('. ') || 'Weather conditions are optimal'
+      };
+    }
+
+    return {
+      multiplier: 1.0,
+      description: 'No weather observations or IoT weather sensor readings recorded (neutral baseline multiplier applied)'
     };
   }
 
@@ -516,52 +642,69 @@ export class YieldPredictor extends EventEmitter {
     farmContext: FarmContext, 
     cropData: CropData
   ): Promise<{ multiplier: number; description: string }> {
-    
-    // Analyze soil sensor data
+    const moistures: number[] = [];
+    const phValues: number[] = [];
+
     if (farmContext.iotSensorData && farmContext.iotSensorData.length > 0) {
       const soilReadings = farmContext.iotSensorData
         .filter(r => r.readings.soilMoisture !== undefined || r.readings.soilPH !== undefined)
-        .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
-        .slice(0, 10); // Last 10 readings
-      
-      if (soilReadings.length > 0) {
-        const avgMoisture = soilReadings
-          .filter(r => r.readings.soilMoisture !== undefined)
-          .reduce((sum, r) => sum + r.readings.soilMoisture!, 0) / soilReadings.length;
-        
-        const avgPH = soilReadings
-          .filter(r => r.readings.soilPH !== undefined)
-          .reduce((sum, r) => sum + r.readings.soilPH!, 0) / soilReadings.length;
-        
-        let multiplier = 1.0;
-        let description = 'Soil conditions are good';
-        
-        // Soil moisture optimization
-        const optimalMoisture = this.getOptimalSoilMoisture(cropData.cropType);
-        const moistureDeviation = Math.abs(avgMoisture - optimalMoisture) / optimalMoisture;
-        
-        if (moistureDeviation > 0.3) {
-          multiplier *= 0.8; // 20% reduction for poor soil moisture
-          description = `Poor soil moisture (${avgMoisture.toFixed(1)}% vs optimal ${optimalMoisture}%)`;
-        } else if (moistureDeviation > 0.15) {
-          multiplier *= 0.92; // 8% reduction for suboptimal moisture
-          description = `Suboptimal soil moisture (${avgMoisture.toFixed(1)}%)`;
-        }
-        
-        // pH optimization
-        const optimalPH = this.getOptimalSoilPH(cropData.cropType);
-        if (avgPH && Math.abs(avgPH - optimalPH) > 1.0) {
-          multiplier *= 0.9; // 10% reduction for poor pH
-          description += `. Soil pH needs adjustment (${avgPH.toFixed(1)} vs optimal ${optimalPH})`;
-        }
-        
-        return { multiplier, description };
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+        .slice(0, 10);
+
+      for (const r of soilReadings) {
+        if (r.readings.soilMoisture !== undefined) moistures.push(r.readings.soilMoisture);
+        if (r.readings.soilPH !== undefined) phValues.push(r.readings.soilPH);
       }
     }
-    
-    return { 
-      multiplier: 0.95, 
-      description: 'Soil health impact estimated (limited soil data available)' 
+
+    const soilLab = farmContext.environmentalData?.soilConditions;
+    if (phValues.length === 0 && soilLab?.ph !== undefined) {
+      phValues.push(soilLab.ph);
+    }
+
+    if (moistures.length > 0 || phValues.length > 0) {
+      let multiplier = 1.0;
+      const notes: string[] = [];
+
+      if (moistures.length > 0) {
+        const avgMoisture = moistures.reduce((sum, m) => sum + m, 0) / moistures.length;
+        const optimalMoisture = this.getOptimalSoilMoisture(cropData.cropType);
+        const moistureDeviation = Math.abs(avgMoisture - optimalMoisture) / optimalMoisture;
+
+        if (moistureDeviation > 0.3) {
+          multiplier *= 0.8;
+          notes.push(`Poor soil moisture (${avgMoisture.toFixed(1)}% vs optimal ${optimalMoisture}%)`);
+        } else if (moistureDeviation > 0.15) {
+          multiplier *= 0.92;
+          notes.push(`Suboptimal soil moisture (${avgMoisture.toFixed(1)}% vs optimal ${optimalMoisture}%)`);
+        } else {
+          notes.push(`Adequate soil moisture (${avgMoisture.toFixed(1)}%)`);
+        }
+      }
+
+      if (phValues.length > 0) {
+        const avgPH = phValues.reduce((sum, p) => sum + p, 0) / phValues.length;
+        const optimalPH = this.getOptimalSoilPH(cropData.cropType);
+        if (Math.abs(avgPH - optimalPH) > 1.0) {
+          multiplier *= 0.9;
+          notes.push(`Soil pH outside target range (${avgPH.toFixed(1)} vs optimal ${optimalPH})`);
+        }
+      }
+
+      if (soilLab?.organicMatterPct !== undefined && soilLab.organicMatterPct < 2.0) {
+        multiplier *= 0.95;
+        notes.push(`Low soil organic matter (${soilLab.organicMatterPct.toFixed(1)}%)`);
+      }
+
+      return {
+        multiplier,
+        description: notes.join('. ') || 'Soil conditions are favorable'
+      };
+    }
+
+    return {
+      multiplier: 1.0,
+      description: 'No soil moisture sensors or soil lab test results recorded (neutral baseline multiplier applied)'
     };
   }
 
@@ -722,17 +865,41 @@ export class YieldPredictor extends EventEmitter {
     cropData: CropData,
     farmContext: FarmContext
   ): Promise<HistoricalComparison> {
-    
-    // Simulated historical data (in production, this would come from database)
-    const lastYearYield = cropData.targetYield * (0.8 + Math.random() * 0.4);
-    const avgYieldLast3Years = cropData.targetYield * (0.85 + Math.random() * 0.3);
-    
+    const allYields = farmContext.historicalData?.previousYields ?? [];
+    const matchingYields = allYields
+      .filter(record => record.cropType === cropData.cropType)
+      .sort((a, b) => b.harvestYear - a.harvestYear);
+    const records = matchingYields.length > 0 ? matchingYields : allYields;
+
+    if (records.length === 0) {
+      return {
+        averageYieldLastYear: 0,
+        averageYieldLast3Years: 0,
+        percentageChangeFromLastYear: 0,
+        percentageChangeFromAverage: 0,
+        hasPersistedHistory: false,
+        sourceNote: 'No historical yield records persisted for this farm'
+      };
+    }
+
+    const lastYearYield = records[0].actualYieldKg;
+    const recent3 = records.slice(0, 3);
+    const avgYieldLast3Years =
+      recent3.reduce((sum, r) => sum + r.actualYieldKg, 0) / recent3.length;
+
     return {
       averageYieldLastYear: Math.round(lastYearYield),
       averageYieldLast3Years: Math.round(avgYieldLast3Years),
-      percentageChangeFromLastYear: Math.round(((predictedYield - lastYearYield) / lastYearYield) * 100),
-      percentageChangeFromAverage: Math.round(((predictedYield - avgYieldLast3Years) / avgYieldLast3Years) * 100),
-      rankingInRegion: Math.floor(Math.random() * 20) + 1 // Top 20 in region
+      percentageChangeFromLastYear:
+        lastYearYield > 0
+          ? Math.round(((predictedYield - lastYearYield) / lastYearYield) * 100)
+          : 0,
+      percentageChangeFromAverage:
+        avgYieldLast3Years > 0
+          ? Math.round(((predictedYield - avgYieldLast3Years) / avgYieldLast3Years) * 100)
+          : 0,
+      hasPersistedHistory: true,
+      sourceNote: `Computed from ${records.length} persisted harvest record(s)`
     };
   }
 
@@ -956,16 +1123,7 @@ export class YieldPredictor extends EventEmitter {
   }
 
   private generateRequestId(): string {
-    return `yield_req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
-  }
-
-  private generateSimulatedWeatherConditions(): any {
-    return {
-      avgTemperature: 20 + Math.random() * 15,
-      totalRainfall: Math.random() * 1000,
-      avgHumidity: 40 + Math.random() * 40,
-      extremeWeatherDays: Math.floor(Math.random() * 10)
-    };
+    return `yield_req_${randomUUID()}`;
   }
 }
 

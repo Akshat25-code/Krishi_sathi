@@ -35,10 +35,13 @@ const dateRangeSchema = Joi.object({
   endDate: Joi.date().greater(Joi.ref('startDate')).required()
 });
 
+const IDENTIFIER_PATTERN = /^[a-zA-Z0-9_-]{3,255}$/;
+
 // Farm profile validation schema
 export const farmProfileSchema = Joi.object({
-  farmId: Joi.string().alphanum().min(3).max(255).required(),
-  farmerId: Joi.string().alphanum().min(3).max(255).required(),
+  farmId: Joi.string().pattern(IDENTIFIER_PATTERN).required(),
+  farmerId: Joi.string().pattern(IDENTIFIER_PATTERN).required(),
+  farmName: Joi.string().max(255).optional(),
   location: locationSchema.required(),
   farmSize: Joi.number().min(0.1).max(10000).required(), // 0.1 to 10,000 acres
   soilType: Joi.alternatives()
@@ -60,30 +63,37 @@ export const farmProfileSchema = Joi.object({
 
 // Crop data validation schema
 export const cropDataSchema = Joi.object({
-  cropId: Joi.string().alphanum().min(3).max(255).required(),
+  cropId: Joi.string().pattern(IDENTIFIER_PATTERN).required(),
+  farmId: Joi.string().pattern(IDENTIFIER_PATTERN).optional(),
   cropType: Joi.string().valid(
     'WHEAT', 'RICE', 'COTTON', 'SUGARCANE', 'MAIZE', 'SOYBEAN', 
     'TOMATO', 'POTATO', 'ONION', 'MUSTARD', 'GROUNDNUT', 'SUNFLOWER'
   ).required(),
   variety: Joi.string().max(255).required(),
-  plantingDate: Joi.date().max('now').required(),
+  plantingDate: Joi.date().required(),
   expectedHarvestDate: Joi.date().greater(Joi.ref('plantingDate')).required(),
   currentGrowthStage: Joi.string().valid(
     'GERMINATION', 'SEEDLING', 'VEGETATIVE', 'FLOWERING', 'FRUITING', 'MATURITY', 'HARVEST_READY'
   ).required(),
   areaPlanted: Joi.number().min(0.01).max(1000).required(), // 0.01 to 1000 acres
-  targetYield: Joi.number().min(1).max(100000).required(), // 1 to 100,000 kg
-  currentHealth: Joi.object().optional()
+  targetYield: Joi.number().min(1).max(1000000).required(),
+  currentHealth: Joi.object({
+    score: Joi.number().min(0).max(1).optional()
+  }).unknown(true).optional()
 });
 
 // Sensor reading validation schema
 export const sensorReadingSchema = Joi.object({
-  sensorId: Joi.string().alphanum().min(3).max(255).required(),
+  sensorId: Joi.string().pattern(IDENTIFIER_PATTERN).required(),
+  farmId: Joi.string().pattern(IDENTIFIER_PATTERN).optional(),
   sensorType: Joi.string().valid(
-    'SOIL_MOISTURE', 'TEMPERATURE', 'HUMIDITY', 'PH_SENSOR', 'LIGHT_SENSOR', 'WEATHER_STATION'
+    'SOIL_MOISTURE', 'TEMPERATURE', 'HUMIDITY', 'PH_SENSOR', 'LIGHT_SENSOR', 'WEATHER_STATION',
+    'SOIL_MOISTURE_SENSOR', 'TEMPERATURE_SENSOR', 'HUMIDITY_SENSOR', 'NUTRIENT_SENSOR',
+    'CAMERA', 'IRRIGATION_CONTROLLER', 'PEST_TRAP', 'WATER_LEVEL_SENSOR', 'FLOW_RATE',
+    'PH', 'NITROGEN', 'PHOSPHORUS', 'POTASSIUM', 'LIGHT', 'PRESSURE', 'WIND_SPEED', 'RAINFALL'
   ).required(),
   location: locationSchema.required(),
-  timestamp: Joi.date().max('now').required(),
+  timestamp: Joi.date().required(),
   readings: Joi.object({
     temperature: Joi.number().min(-50).max(70).optional(), // -50°C to 70°C
     humidity: Joi.number().min(0).max(100).optional(), // 0% to 100%
@@ -109,9 +119,9 @@ export const farmContextSchema = Joi.object({
 
 // Yield forecast validation schema
 export const yieldForecastSchema = Joi.object({
-  cropId: Joi.string().alphanum().min(3).max(255).required(),
+  cropId: Joi.string().pattern(IDENTIFIER_PATTERN).required(),
   forecastDate: Joi.date().required(),
-  predictedYield: Joi.number().min(0).max(100000).required(),
+  predictedYield: Joi.number().min(0).max(1000000).required(),
   confidenceLevel: Joi.number().min(0).max(1).required(),
   influencingFactors: Joi.array().items(Joi.object({
     factor: Joi.string().max(255).required(),
@@ -125,7 +135,7 @@ export const yieldForecastSchema = Joi.object({
 
 // Risk assessment validation schema
 export const riskAssessmentSchema = Joi.object({
-  farmId: Joi.string().alphanum().min(3).max(255).required(),
+  farmId: Joi.string().pattern(IDENTIFIER_PATTERN).required(),
   assessmentDate: Joi.date().required(),
   overallRiskScore: Joi.number().integer().min(0).max(100).required(),
   riskCategories: Joi.array().items(Joi.object({
@@ -150,13 +160,75 @@ export const resourceConstraintsSchema = Joi.object({
 
 // Optimization plan validation schema
 export const optimizationPlanSchema = Joi.object({
-  farmId: Joi.string().alphanum().min(3).max(255).required(),
+  farmId: Joi.string().pattern(IDENTIFIER_PATTERN).required(),
   planDate: Joi.date().required(),
   optimizationGoals: Joi.array().optional(),
   resourceAllocations: Joi.array().optional(),
   timingRecommendations: Joi.array().optional(),
   expectedOutcomes: Joi.array().optional(),
   implementationSchedule: Joi.object().optional()
+});
+
+// Phase 3 ingestion & API schemas
+export const farmIdParamSchema = Joi.string().pattern(IDENTIFIER_PATTERN).required();
+
+export const soilTestInputSchema = Joi.object({
+  sampleId: Joi.string().pattern(IDENTIFIER_PATTERN).optional(),
+  sampleDate: Joi.date().default(() => new Date()),
+  ph: Joi.number().min(0).max(14).optional(),
+  organicMatterPct: Joi.number().min(0).max(100).optional(),
+  nitrogenPpm: Joi.number().min(0).max(10000).optional(),
+  phosphorusPpm: Joi.number().min(0).max(10000).optional(),
+  potassiumPpm: Joi.number().min(0).max(10000).optional(),
+  electricalConductivity: Joi.number().min(0).max(50).optional(),
+  micronutrients: Joi.object().pattern(Joi.string(), Joi.number()).optional(),
+  laboratoryName: Joi.string().max(255).optional(),
+  rawResults: Joi.object().unknown(true).optional()
+});
+
+export const yieldHistoryInputSchema = Joi.object({
+  historyId: Joi.string().pattern(IDENTIFIER_PATTERN).optional(),
+  cropId: Joi.string().pattern(IDENTIFIER_PATTERN).optional(),
+  cropType: Joi.string().valid(
+    'WHEAT', 'RICE', 'COTTON', 'SUGARCANE', 'MAIZE', 'SOYBEAN',
+    'TOMATO', 'POTATO', 'ONION', 'MUSTARD', 'GROUNDNUT', 'SUNFLOWER'
+  ).required(),
+  harvestYear: Joi.number().integer().min(1900).max(2100).required(),
+  harvestDate: Joi.date().optional(),
+  actualYieldKg: Joi.number().min(0).max(10000000).required(),
+  areaPlantedAcres: Joi.number().min(0.01).max(10000).optional(),
+  yieldPerAcre: Joi.number().min(0).optional(),
+  weatherSummary: Joi.object().unknown(true).optional(),
+  notes: Joi.string().max(1000).optional()
+});
+
+export const weatherObservationInputSchema = Joi.object({
+  observationId: Joi.string().pattern(IDENTIFIER_PATTERN).optional(),
+  observedAt: Joi.date().default(() => new Date()),
+  source: Joi.string().max(100).default('SUPPLIED'),
+  isForecast: Joi.boolean().default(false),
+  temperatureC: Joi.number().min(-50).max(70).optional(),
+  tempMinC: Joi.number().min(-50).max(70).optional(),
+  tempMaxC: Joi.number().min(-50).max(70).optional(),
+  humidityPct: Joi.number().min(0).max(100).optional(),
+  rainfallMm: Joi.number().min(0).max(2000).optional(),
+  windSpeedKmh: Joi.number().min(0).max(300).optional(),
+  solarRadiation: Joi.number().min(0).max(100).optional(),
+  evapotranspirationMm: Joi.number().min(0).max(50).optional(),
+  rawPayload: Joi.object().unknown(true).optional()
+});
+
+export const marketPriceRecordSchema = Joi.object({
+  priceId: Joi.string().pattern(IDENTIFIER_PATTERN).optional(),
+  cropType: Joi.string().min(2).max(100).required(),
+  region: Joi.string().min(2).max(255).required(),
+  mandiName: Joi.string().max(255).optional(),
+  recordedDate: Joi.date().required(),
+  pricePerQuintal: Joi.number().min(0).max(1000000).required(),
+  volumeQuintals: Joi.number().min(0).optional(),
+  marketCondition: Joi.string().max(50).optional(),
+  source: Joi.string().max(100).default('SUPPLIED'),
+  metadata: Joi.object().unknown(true).optional()
 });
 
 // ============================================================================

@@ -197,6 +197,7 @@ describe('PostgreSQL Reliability Integration (PostgreSQL 17 TEST_DATABASE_URL)',
       expect(statusAfter.executed.map((m) => m.id)).toEqual([
         '001_create_intelligence_tables',
         '002_phase2_reliability_repairs',
+        '003_intelligence_engine_integration',
       ]);
 
       // Verify normalized SHA-256 checksums stored
@@ -270,6 +271,7 @@ describe('PostgreSQL Reliability Integration (PostgreSQL 17 TEST_DATABASE_URL)',
       expect(migrations.rows.map((r) => r.migration_id)).toEqual([
         '001_create_intelligence_tables',
         '002_phase2_reliability_repairs',
+        '003_intelligence_engine_integration',
       ]);
 
       const heldLocks = await poolA.query(
@@ -329,6 +331,7 @@ describe('PostgreSQL Reliability Integration (PostgreSQL 17 TEST_DATABASE_URL)',
       expect(files).toEqual([
         '001_create_intelligence_tables.sql',
         '002_phase2_reliability_repairs.sql',
+        '003_intelligence_engine_integration.sql',
       ]);
       await testPool.end();
     });
@@ -379,24 +382,28 @@ describe('PostgreSQL Reliability Integration (PostgreSQL 17 TEST_DATABASE_URL)',
       // Preflight must classify as EXISTING_WITH_HISTORY with legacy-compatible 001 checksum
       const preflight = await runner.inspectDatabaseCompatibility();
       expect(preflight.category).toBe('EXISTING_WITH_HISTORY');
-      expect(preflight.pendingMigrations).toEqual(['002_phase2_reliability_repairs.sql']);
+      expect(preflight.pendingMigrations).toEqual([
+        '002_phase2_reliability_repairs.sql',
+        '003_intelligence_engine_integration.sql',
+      ]);
       expect(preflight.checksumAudit[0].status).toBe('LEGACY_COMPATIBLE');
       expect(preflight.driftDetected).toEqual([]);
 
-      // Run upgrade migration 002
+      // Run upgrade migration 002 + 003
       await runner.runMigrations();
 
       // Verify migration 001 record & legacy checksum were NOT overwritten
       const historyRows = await testPool.query(
         `SELECT migration_id, executed_at, checksum FROM schema_migrations ORDER BY id ASC`
       );
-      expect(historyRows.rows).toHaveLength(2);
+      expect(historyRows.rows).toHaveLength(3);
       expect(historyRows.rows[0].migration_id).toBe('001_create_intelligence_tables');
       expect(historyRows.rows[0].checksum).toBe('511c8382');
       expect(new Date(historyRows.rows[0].executed_at).toISOString()).toBe(
         legacyExecutedAt.toISOString()
       );
       expect(historyRows.rows[1].migration_id).toBe('002_phase2_reliability_repairs');
+      expect(historyRows.rows[2].migration_id).toBe('003_intelligence_engine_integration');
 
       // Verify preserved legacy plain strings, arrays, objects, numeric/boolean strings, and nulls
       const repo = new IntelligenceRepository(testPool);
@@ -651,6 +658,7 @@ describe('PostgreSQL Reliability Integration (PostgreSQL 17 TEST_DATABASE_URL)',
       expect(status.executed.map((m) => m.id)).toEqual([
         '001_create_intelligence_tables',
         '002_phase2_reliability_repairs',
+        '003_intelligence_engine_integration',
       ]);
 
       await testPool.end();

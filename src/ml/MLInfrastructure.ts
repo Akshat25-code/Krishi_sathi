@@ -6,6 +6,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 import { ModelManager, defaultModelManagerConfig, MLModel, ModelPrediction } from './ModelManager';
 import { FeatureEngineer, defaultFeatureEngineeringConfig } from './FeatureEngineering';
 import { ModelDeploymentManager, defaultDeploymentConfig } from './ModelDeployment';
@@ -183,26 +184,22 @@ export class MLInfrastructureManager extends EventEmitter implements IMLInfrastr
       if (!model) {
         throw new Error(`No suitable model found for analysis type: ${request.analysisType}`);
       }
-      
-      // Step 3: Submit compute task
-      const taskId = await this.computeManager.submitTask(
-        'INFERENCE',
-        model.modelId,
-        features,
-        request.priority,
-        request.batchSize || 1
-      );
-      
-      // Step 4: Wait for inference completion
+
+      // Step 3: Execute deterministic model inference via ModelManager
       const inferenceStartTime = Date.now();
-      const inferenceResult = await this.waitForTaskCompletion(taskId);
+      const modelPrediction = await this.modelManager.predict(model.modelId, features);
+      const inferenceResult = {
+        ...modelPrediction.output,
+        confidence: modelPrediction.confidence,
+        resourceUsed: this.config.enableDistributedProcessing ? 'distributed_cpu' : 'cpu_primary'
+      };
       const inferenceTime = Date.now() - inferenceStartTime;
-      
-      // Step 5: Post-processing
+
+      // Step 4: Post-processing
       const postProcessingStartTime = Date.now();
       const processedResult = await this.postProcessResult(
-        inferenceResult, 
-        request.analysisType, 
+        inferenceResult,
+        request.analysisType,
         features
       );
       const postProcessingTime = Date.now() - postProcessingStartTime;
@@ -400,27 +397,41 @@ export class MLInfrastructureManager extends EventEmitter implements IMLInfrastr
           confidence: inferenceResult.confidence
         };
         
-      case 'GROWTH_FORECAST':
+      case 'GROWTH_FORECAST': {
+        const nextStageDate =
+          inferenceResult.nextStageDate instanceof Date
+            ? inferenceResult.nextStageDate
+            : new Date(inferenceResult.nextStageDate || Date.now() + 7 * 24 * 60 * 60 * 1000);
         return {
           result: {
             currentStage: inferenceResult.currentStage,
-            nextStageDate: inferenceResult.nextStageDate,
-            daysToNextStage: this.calculateDaysToNextStage(inferenceResult.nextStageDate),
+            nextStage: inferenceResult.nextStage,
+            nextStageDate,
+            daysToNextStage: this.calculateDaysToNextStage(nextStageDate),
+            progressPercentage: inferenceResult.progressPercentage,
             recommendations: this.generateGrowthRecommendations(inferenceResult, features)
           },
-          confidence: inferenceResult.confidence
+          confidence: inferenceResult.confidence ?? 0.75
         };
-        
-      case 'RISK_ASSESSMENT':
+      }
+
+      case 'RISK_ASSESSMENT': {
+        const diseaseRisk =
+          typeof inferenceResult.diseaseRisk === 'number' ? inferenceResult.diseaseRisk : 0;
         return {
           result: {
-            riskLevel: this.categorizeRiskLevel(inferenceResult.diseaseRisk),
+            riskLevel:
+              inferenceResult.status === 'INSUFFICIENT_DATA'
+                ? 'UNAVAILABLE'
+                : this.categorizeRiskLevel(diseaseRisk),
             diseaseType: inferenceResult.diseaseType,
-            preventiveActions: inferenceResult.recommendations,
+            status: inferenceResult.status ?? 'COMPLETED',
+            preventiveActions: inferenceResult.recommendations ?? [],
             monitoringAdvice: this.generateMonitoringAdvice(inferenceResult, features)
           },
-          confidence: inferenceResult.confidence
+          confidence: inferenceResult.confidence ?? 0
         };
+      }
         
       default:
         return {
@@ -690,7 +701,7 @@ export class MLInfrastructureManager extends EventEmitter implements IMLInfrastr
   }
 
   private generatePredictionId(): string {
-    return `pred_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return `pred_${randomUUID()}`;
   }
 
   /**

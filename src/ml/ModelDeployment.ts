@@ -6,6 +6,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 import { MLModel, ModelPrediction, PerformanceMetrics } from './ModelManager';
 
 // ============================================================================
@@ -444,19 +445,19 @@ export class ModelDeploymentManager extends EventEmitter {
 
   private async performHealthCheck(deployment: ModelDeployment): Promise<void> {
     try {
-      // Simulate health check
-      const isHealthy = Math.random() > 0.05; // 95% success rate
-      
+      const metrics = deployment.performanceMetrics;
+      const isHealthy =
+        metrics.errorRate <= this.config.maxErrorRate &&
+        metrics.averageLatency <= this.config.maxLatencyMs;
+
       if (!isHealthy) {
         console.warn(`⚠️ Health check failed for deployment ${deployment.deploymentId}`);
         this.emit('healthCheckFailed', deployment);
-        
-        // Auto-rollback if configured
+
         if (this.config.autoRollbackOnHealthFailure) {
-          await this.rollbackDeployment(deployment.deploymentId, 'Health check failure');
+          await this.rollbackDeployment(deployment.deploymentId, 'Health check threshold exceeded');
         }
       }
-      
     } catch (error) {
       console.error(`❌ Health check error for ${deployment.deploymentId}:`, error);
     }
@@ -509,7 +510,7 @@ export class ModelDeploymentManager extends EventEmitter {
   }
 
   private generateDeploymentId(): string {
-    return `deploy_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return `deploy_${randomUUID()}`;
   }
 
   destroy(): void {

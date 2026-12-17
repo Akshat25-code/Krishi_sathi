@@ -6,6 +6,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 import { FeatureVector } from '../types/intelligence';
 export type { FeatureVector };
 
@@ -324,8 +325,8 @@ export class ModelManager extends EventEmitter {
                 trainingDate: new Date('2024-01-01'),
                 isActive: true,
                 metadata: {
-                    description: 'Predicts crop yield based on environmental and farming factors',
-                    inputFeatures: ['temperature', 'rainfall', 'soil_moisture', 'fertilizer_amount', 'crop_type'],
+                    description: 'Predicts crop yield using environmental, crop, and historical factors',
+                    inputFeatures: [],
                     outputFormat: 'predicted_yield_kg',
                     trainingDataSize: 10000,
                     validationAccuracy: 0.87,
@@ -344,7 +345,7 @@ export class ModelManager extends EventEmitter {
                 isActive: true,
                 metadata: {
                     description: 'Predicts crop growth stage transitions',
-                    inputFeatures: ['days_since_planting', 'temperature', 'rainfall', 'crop_type'],
+                    inputFeatures: [],
                     outputFormat: 'growth_stage_probability',
                     trainingDataSize: 8000,
                     validationAccuracy: 0.84,
@@ -362,8 +363,8 @@ export class ModelManager extends EventEmitter {
                 trainingDate: new Date('2024-01-01'),
                 isActive: true,
                 metadata: {
-                    description: 'Detects crop diseases from environmental conditions',
-                    inputFeatures: ['humidity', 'temperature', 'leaf_wetness', 'crop_type'],
+                    description: 'Assesses environmental disease risk preconditions',
+                    inputFeatures: [],
                     outputFormat: 'disease_probability',
                     trainingDataSize: 12000,
                     validationAccuracy: 0.89,
@@ -382,7 +383,7 @@ export class ModelManager extends EventEmitter {
                 isActive: true,
                 metadata: {
                     description: 'Optimizes water, fertilizer, and farm input allocations',
-                    inputFeatures: ['temperature', 'rainfall', 'soil_moisture', 'area_planted'],
+                    inputFeatures: [],
                     outputFormat: 'optimization_score',
                     trainingDataSize: 9000,
                     validationAccuracy: 0.85,
@@ -401,7 +402,7 @@ export class ModelManager extends EventEmitter {
                 isActive: true,
                 metadata: {
                     description: 'Forecasts agricultural commodity price trends and volatility',
-                    inputFeatures: ['temperature', 'rainfall', 'area_planted'],
+                    inputFeatures: [],
                     outputFormat: 'price_trend_score',
                     trainingDataSize: 10000,
                     validationAccuracy: 0.82,
@@ -430,11 +431,10 @@ export class ModelManager extends EventEmitter {
     }
 
     private createModelInstance(model: MLModel): any {
-        // In production, this would load actual ML models (TensorFlow, PyTorch, etc.)
         return {
             modelId: model.modelId,
             modelType: model.modelType,
-            predict: (input: any) => this.mockPredict(model, input),
+            predict: (input: FeatureVector) => this.computeDeterministicModelOutput(model, input),
             getMetadata: () => model.metadata
         };
     }
@@ -447,40 +447,145 @@ export class ModelManager extends EventEmitter {
             throw new Error(`Model not available: ${modelId}`);
         }
 
-        // Simulate inference delay
-        await new Promise(resolve => setTimeout(resolve, Math.random() * 100));
-
-        return this.mockPredict(model, input);
+        return this.computeDeterministicModelOutput(model, input);
     }
 
-    private mockPredict(model: MLModel, input: FeatureVector): any {
-        // Mock prediction logic based on model type
+    private computeDeterministicModelOutput(model: MLModel, input: FeatureVector): any {
+        const f = input.features ?? {};
+        const cropBaselineYieldPerAcre: Record<number, number> = {
+            1: 1800, // WHEAT
+            2: 2200, // RICE
+            3: 900,  // COTTON
+            4: 30000,// SUGARCANE
+            5: 2400, // MAIZE
+            6: 1100, // SOYBEAN
+            7: 12000,// TOMATO
+            8: 9500, // POTATO
+            9: 8000, // ONION
+        };
+
         switch (model.modelType) {
-            case 'YIELD_PREDICTION':
-                return {
-                    predictedYield: Math.random() * 2000 + 1000, // 1000-3000 kg
-                    confidence: 0.85,
-                    factors: ['weather', 'soil', 'fertilizer']
-                };
+            case 'YIELD_PREDICTION': {
+                const area = f.area_planted ?? f.farm_size ?? 1;
+                const cropCode = Math.round(f.crop_type ?? f.crop_type_encoded ?? 1);
+                const historicalMean = f.historical_yield_mean;
+                const targetYield = f.target_yield;
+                const baseline =
+                    typeof historicalMean === 'number' && historicalMean > 0
+                        ? historicalMean
+                        : typeof targetYield === 'number' && targetYield > 0
+                            ? targetYield
+                            : area * (cropBaselineYieldPerAcre[cropCode] ?? 1800);
 
-            case 'GROWTH_STAGE_PREDICTION':
-                const stages = ['GERMINATION', 'SEEDLING', 'VEGETATIVE', 'FLOWERING', 'FRUITING', 'MATURITY'];
-                return {
-                    currentStage: stages[Math.floor(Math.random() * stages.length)],
-                    nextStageDate: new Date(Date.now() + Math.random() * 14 * 24 * 60 * 60 * 1000),
-                    confidence: 0.82
-                };
+                let multiplier = 1.0;
+                const usedFactors: string[] = [];
 
-            case 'DISEASE_DETECTION':
-                return {
-                    diseaseRisk: Math.random(),
-                    diseaseType: Math.random() > 0.7 ? 'leaf_blight' : 'none',
-                    confidence: 0.88,
-                    recommendations: ['monitor_humidity', 'apply_fungicide']
-                };
+                const moisture = f.soil_moisture_mean ?? f.soil_moisture;
+                if (moisture !== undefined) {
+                    usedFactors.push('soil_moisture');
+                    if (moisture < 25) multiplier -= 0.14;
+                    else if (moisture < 35) multiplier -= 0.06;
+                    else if (moisture <= 65) multiplier += 0.04;
+                    else multiplier -= 0.08;
+                }
 
-            default:
-                return { prediction: Math.random(), confidence: 0.75 };
+                const temp = f.temperature ?? f.temperature_mean ?? f.weather_temperature;
+                if (temp !== undefined) {
+                    usedFactors.push('temperature');
+                    if (temp >= 18 && temp <= 30) multiplier += 0.03;
+                    else if (temp > 38 || temp < 10) multiplier -= 0.12;
+                    else multiplier -= 0.04;
+                }
+
+                if (f.soil_ph !== undefined) {
+                    usedFactors.push('soil_ph');
+                    if (f.soil_ph >= 6.0 && f.soil_ph <= 7.5) multiplier += 0.03;
+                    else if (f.soil_ph < 5.2 || f.soil_ph > 8.4) multiplier -= 0.08;
+                }
+
+                if (historicalMean !== undefined) {
+                    usedFactors.push('historical_yield');
+                }
+
+                const predictedYield = Math.max(0, Math.round(baseline * multiplier));
+                const confidence = this.calculateConfidence(model, { usedFactorCount: usedFactors.length });
+                return {
+                    predictedYield,
+                    confidence,
+                    factors: usedFactors.length > 0 ? usedFactors : ['crop_baseline'],
+                    isEmpiricalBaseline: true
+                };
+            }
+
+            case 'GROWTH_STAGE_PREDICTION': {
+                const stages = ['GERMINATION', 'SEEDLING', 'VEGETATIVE', 'FLOWERING', 'FRUITING', 'MATURITY', 'HARVEST_READY'];
+                const daysSincePlanting = Math.max(0, f.days_since_planting ?? 0);
+                const stageIdx = Math.min(
+                    stages.length - 1,
+                    Math.max(0, Math.round((f.growth_stage_encoded ?? 1) - 1))
+                );
+                const temp = f.temperature ?? f.temperature_mean ?? f.weather_temperature;
+                const gddRate = temp !== undefined ? Math.max(0.5, Math.min(1.5, temp / 24)) : 1.0;
+                const estimatedDaysToNext = Math.max(3, Math.round(14 / gddRate));
+                const daysPerStage = Math.max(7, Math.round(daysSincePlanting / Math.max(1, stageIdx + 1)));
+
+                return {
+                    currentStage: stages[stageIdx],
+                    nextStage: stages[Math.min(stages.length - 1, stageIdx + 1)],
+                    nextStageDate: new Date(Date.now() + estimatedDaysToNext * 24 * 60 * 60 * 1000),
+                    progressPercentage: Math.min(100, Math.round(((stageIdx + 1) / stages.length) * 100)),
+                    confidence: this.calculateConfidence(model, {
+                        usedFactorCount: (temp !== undefined ? 2 : 1)
+                    }),
+                    estimatedDaysPerStage: daysPerStage,
+                    isEmpiricalBaseline: true
+                };
+            }
+
+            case 'DISEASE_DETECTION': {
+                const humidity = f.humidity ?? f.humidity_mean ?? f.weather_humidity;
+                const temp = f.temperature ?? f.temperature_mean ?? f.weather_temperature;
+                if (humidity === undefined && temp === undefined) {
+                    return {
+                        diseaseRisk: null,
+                        diseaseType: 'unavailable',
+                        status: 'INSUFFICIENT_DATA',
+                        confidence: 0,
+                        recommendations: []
+                    };
+                }
+
+                let diseaseRisk = 0.15;
+                if (humidity !== undefined && humidity >= 80) diseaseRisk += 0.35;
+                else if (humidity !== undefined && humidity >= 65) diseaseRisk += 0.15;
+                if (temp !== undefined && temp >= 20 && temp <= 32 && humidity !== undefined && humidity >= 75) {
+                    diseaseRisk += 0.2;
+                }
+                const clampedRisk = Math.max(0, Math.min(1, Number(diseaseRisk.toFixed(2))));
+
+                return {
+                    diseaseRisk: clampedRisk,
+                    diseaseType: clampedRisk >= 0.6 ? 'fungal_blight_precondition' : 'none',
+                    confidence: this.calculateConfidence(model, {
+                        usedFactorCount: (humidity !== undefined ? 1 : 0) + (temp !== undefined ? 1 : 0)
+                    }),
+                    recommendations:
+                        clampedRisk >= 0.5
+                            ? ['monitor_humidity', 'inspect_foliage_for_fungal_spots']
+                            : ['maintain_standard_field_scouting'],
+                    isEmpiricalBaseline: true
+                };
+            }
+
+            default: {
+                const featureCount = Object.keys(f).length;
+                const score = Math.max(0.1, Math.min(0.95, Number((0.4 + Math.min(featureCount, 20) * 0.02).toFixed(2))));
+                return {
+                    prediction: score,
+                    confidence: this.calculateConfidence(model, { usedFactorCount: Math.min(featureCount, 4) }),
+                    isEmpiricalBaseline: true
+                };
+            }
         }
     }
 
@@ -496,18 +601,25 @@ export class ModelManager extends EventEmitter {
 
     private validateInput(model: MLModel, input: FeatureVector): void {
         const requiredFeatures = model.metadata.inputFeatures;
-        const providedFeatures = Object.keys(input.features);
+        const providedFeatures = Object.keys(input.features ?? {});
 
         for (const feature of requiredFeatures) {
             if (!providedFeatures.includes(feature)) {
                 throw new Error(`Missing required feature: ${feature}`);
             }
         }
+
+        for (const [key, value] of Object.entries(input.features ?? {})) {
+            if (typeof value !== 'number' || !Number.isFinite(value)) {
+                throw new Error(`Invalid numeric value for feature "${key}"`);
+            }
+        }
     }
 
     private calculateConfidence(model: MLModel, output: any): number {
-        // Simple confidence calculation based on model accuracy
-        return model.accuracy * (0.9 + Math.random() * 0.1);
+        const factorCount = typeof output?.usedFactorCount === 'number' ? output.usedFactorCount : 1;
+        const completenessRatio = Math.max(0.45, Math.min(1.0, 0.55 + factorCount * 0.1));
+        return Number(Math.max(0.1, Math.min(0.98, model.accuracy * completenessRatio)).toFixed(2));
     }
 
     private cachePrediction(prediction: ModelPrediction): void {
@@ -523,7 +635,7 @@ export class ModelManager extends EventEmitter {
     }
 
     private generatePredictionId(): string {
-        return `pred_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+        return `pred_${randomUUID()}`;
     }
 
     private startModelMonitoring(): void {

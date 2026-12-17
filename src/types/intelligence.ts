@@ -12,14 +12,158 @@ export interface IntelligenceOrchestrator {
     optimizeResources(farmId: string, constraints: ResourceConstraints): Promise<OptimizationPlan>;
 }
 
+export type CalculationMethod = 'ML_MODEL' | 'RULE_BASED' | 'HYBRID' | 'UNAVAILABLE';
+
+export interface ExplainabilityFactor {
+    factor: string;
+    impact: number | string;
+    description: string;
+    actionable?: boolean;
+}
+
+export interface ExplainabilityMetadata {
+    calculationMethod: CalculationMethod;
+    inputsUsed: Record<string, unknown>;
+    influencingFactors: ExplainabilityFactor[];
+    explanation: string;
+    limitations: string[];
+    missingData: string[];
+    evidence?: {
+        confidence?: number;
+        confidenceBasis?: string;
+        sampleCount?: number;
+        dataQualityScore?: number;
+        modelId?: string;
+        modelVersion?: string;
+    };
+    generatedAt: Date;
+}
+
+export interface EngineExecutionStatus {
+    status: 'COMPLETED' | 'PARTIAL' | 'UNAVAILABLE_MISSING_DATA' | 'NOT_CONFIGURED' | 'FAILED';
+    calculationMethod?: CalculationMethod;
+    missingInputs?: string[];
+    limitations?: string[];
+    error?: string;
+}
+
+export interface SoilTestRecord {
+    sampleId: string;
+    farmId: string;
+    sampleDate: Date;
+    ph?: number;
+    organicMatterPct?: number;
+    nitrogenPpm?: number;
+    phosphorusPpm?: number;
+    potassiumPpm?: number;
+    electricalConductivity?: number;
+    micronutrients?: Record<string, number>;
+    laboratoryName?: string;
+    rawResults?: Record<string, unknown>;
+}
+
+export interface WeatherObservationRecord {
+    observationId: string;
+    farmId: string;
+    observedAt: Date;
+    source: string;
+    isForecast: boolean;
+    temperatureC?: number;
+    tempMinC?: number;
+    tempMaxC?: number;
+    humidityPct?: number;
+    rainfallMm?: number;
+    windSpeedKmh?: number;
+    solarRadiation?: number;
+    evapotranspirationMm?: number;
+    rawPayload?: Record<string, unknown>;
+}
+
+export interface CropYieldHistoryRecord {
+    historyId: string;
+    farmId: string;
+    cropId?: string;
+    cropType: string;
+    harvestYear: number;
+    harvestDate?: Date;
+    actualYieldKg: number;
+    areaPlantedAcres?: number;
+    yieldPerAcre?: number;
+    weatherSummary?: Record<string, unknown>;
+    notes?: string;
+}
+
+export interface MarketPriceRecord {
+    priceId?: string;
+    cropType: string;
+    region: string;
+    mandiName?: string;
+    recordedDate: Date;
+    pricePerQuintal: number;
+    volumeQuintals?: number;
+    marketCondition?: string;
+    source?: string;
+    metadata?: Record<string, unknown>;
+}
+
+export interface IntelligenceRunRecord {
+    runId: string;
+    farmId: string;
+    idempotencyKey?: string;
+    requestType: string;
+    status: 'COMPLETED' | 'PARTIAL' | 'INSUFFICIENT_DATA' | 'FAILED';
+    engineStatuses: Record<string, EngineExecutionStatus>;
+    missingInputs: string[];
+    failedEngines: Array<{ engine: string; error: string }>;
+    responsePayload: Record<string, unknown>;
+    createdAt: Date;
+}
+
+export interface FarmIntelligenceStatusReport {
+    farmId: string;
+    farmExists: boolean;
+    checkedAt: Date;
+    dataInventory: {
+        cropsCount: number;
+        sensorReadingsCount: number;
+        iotDevicesCount: number;
+        soilTestsCount: number;
+        yieldHistoryCount: number;
+        weatherObservationsCount: number;
+        marketPriceRecordsCount: number;
+    };
+    engineReadiness: Record<string, EngineExecutionStatus>;
+    missingInputs: string[];
+    incompleteModules: Array<{
+        moduleName: string;
+        status: 'NOT_CONFIGURED' | 'INTERFACE_ONLY';
+        reason: string;
+    }>;
+    lastRun?: {
+        runId: string;
+        status: string;
+        createdAt: Date;
+    } | null;
+}
+
 export interface FarmIntelligence {
     farmId: string;
+    runId?: string;
     generatedAt: Date;
     yieldPredictions: YieldForecast[];
     riskAlerts: RiskAlert[];
     optimizationRecommendations: OptimizationRecommendation[];
     collaborativeInsights: CommunityInsight[];
     performanceMetrics: PerformanceMetrics;
+    riskAssessment?: RiskAssessment;
+    optimizationPlan?: OptimizationPlan;
+    growthStagePredictions?: any[];
+    fertilizerPlan?: any;
+    irrigationPlan?: any;
+    marketIntelligence?: any;
+    engineStatuses?: Record<string, EngineExecutionStatus>;
+    missingInputs?: string[];
+    explainability?: ExplainabilityMetadata;
 }
 
 // ============================================================================
@@ -73,6 +217,8 @@ export interface YieldForecast {
     influencingFactors: InfluenceFactor[];
     scenarioAnalysis: YieldScenario[];
     recommendations: YieldOptimizationRecommendation[];
+    modelUsed?: string;
+    explainability?: ExplainabilityMetadata;
 }
 
 export interface InfluenceFactor {
@@ -109,6 +255,8 @@ export interface RiskAssessment {
     immediateThreats: ImmediateThreat[];
     preventiveActions: PreventiveAction[];
     monitoringRecommendations: MonitoringRecommendation[];
+    engineStatuses?: Record<string, EngineExecutionStatus>;
+    explainability?: ExplainabilityMetadata;
 }
 
 export interface RiskAlert {
@@ -142,6 +290,8 @@ export interface OptimizationPlan {
     timingRecommendations: TimingRecommendation[];
     expectedOutcomes: ExpectedOutcome[];
     implementationSchedule: ImplementationSchedule;
+    explainability?: ExplainabilityMetadata;
+    details?: Record<string, unknown>;
 }
 
 export interface OptimizationRecommendation {
@@ -317,6 +467,9 @@ export interface PredictionResult {
     confidence: number;
     generatedAt: Date;
     validUntil: Date;
+    explainability?: ExplainabilityMetadata;
+    engineName?: string;
+    status?: 'COMPLETED' | 'PARTIAL' | 'UNAVAILABLE' | 'FAILED';
 }
 
 export interface FeatureVector {
@@ -347,15 +500,81 @@ export interface MarketContext {
 }
 
 // These will be expanded in subsequent tasks
-export interface WeatherData { }
-export interface SoilConditions { }
-export interface ClimateData { }
-export interface YieldRecord { }
-export interface WeatherRecord { }
+export interface WeatherData {
+    temperatureC?: number;
+    tempMinC?: number;
+    tempMaxC?: number;
+    humidityPct?: number;
+    rainfallMm?: number;
+    windSpeedKmh?: number;
+    solarRadiation?: number;
+    evapotranspirationMm?: number;
+    observedAt?: Date;
+    source?: string;
+    forecastDays?: Array<{
+        date: Date;
+        tempMinC?: number;
+        tempMaxC?: number;
+        humidityPct?: number;
+        rainfallMm?: number;
+        windSpeedKmh?: number;
+        solarRadiation?: number;
+        evapotranspirationMm?: number;
+    }>;
+}
+export interface SoilConditions {
+    ph?: number;
+    organicMatterPct?: number;
+    nitrogenPpm?: number;
+    phosphorusPpm?: number;
+    potassiumPpm?: number;
+    electricalConductivity?: number;
+    latestSampleDate?: Date;
+    samples?: SoilTestRecord[];
+}
+export interface ClimateData {
+    region?: string;
+    season?: string;
+}
+export interface YieldRecord {
+    historyId?: string;
+    cropId?: string;
+    cropType: string;
+    harvestYear: number;
+    harvestDate?: Date;
+    actualYieldKg: number;
+    areaPlantedAcres?: number;
+    yieldPerAcre?: number;
+    weatherSummary?: Record<string, unknown>;
+}
+export interface WeatherRecord {
+    observedAt: Date;
+    temperatureC?: number;
+    humidityPct?: number;
+    rainfallMm?: number;
+    windSpeedKmh?: number;
+    source?: string;
+}
 export interface PracticeRecord { }
-export interface PriceData { }
-export interface PriceForecast { }
-export interface MarketTrend { }
+export interface PriceData {
+    cropType: string;
+    region: string;
+    mandiName?: string;
+    date: Date;
+    price: number;
+    volume?: number;
+    marketCondition?: string;
+    source?: string;
+}
+export interface PriceForecast {
+    date?: Date;
+    predictedPrice?: number;
+    confidence?: number;
+}
+export interface MarketTrend {
+    direction?: string;
+    description?: string;
+}
 export type JsonFieldValue =
   | Record<string, unknown>
   | unknown[]
@@ -367,23 +586,75 @@ export type JsonFieldValue =
 export type SoilType = JsonFieldValue;
 export type IrrigationType = JsonFieldValue;
 export type TechnologyLevel = JsonFieldValue;
-export interface CropHealthStatus { }
+export interface CropHealthStatus {
+    score?: number;
+}
 export interface RiskLevel { }
 export interface ImpactAssessment { }
 export interface MitigationStrategy { }
-export interface ImmediateThreat { }
-export interface PreventiveAction { }
-export interface MonitoringRecommendation { }
+export interface ImmediateThreat {
+    threatId?: string;
+    threatType?: string;
+    severity?: 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+    description?: string;
+    probability?: number;
+    timeToImpactHours?: number;
+}
+export interface PreventiveAction {
+    actionId?: string;
+    description?: string;
+    priority?: number | string;
+    estimatedCost?: number;
+    timeToCompleteHours?: number;
+    requiredResources?: string[];
+}
+export interface MonitoringRecommendation {
+    parameter?: string;
+    frequency?: string;
+    threshold?: string;
+    reason?: string;
+}
 export interface ImpactEstimate { }
-export interface OptimizationGoal { }
-export interface ResourceAllocation { }
-export interface TimingRecommendation { }
-export interface ExpectedOutcome { }
-export interface ImplementationSchedule { }
-export interface ResourceUsage { }
+export interface OptimizationGoal {
+    goal?: string;
+    targetMetric?: string;
+    priority?: string;
+}
+export interface ResourceAllocation {
+    allocationId?: string;
+    resourceType?: ResourceType;
+    currentUsageAmount?: number;
+    currentUsageUnit?: string;
+    optimizedUsageAmount?: number;
+    optimizedUsageUnit?: string;
+    expectedSavings?: number;
+    confidenceScore?: number;
+}
+export interface TimingRecommendation {
+    activity?: string;
+    recommendedDate?: Date | string;
+    rationale?: string;
+}
+export interface ExpectedOutcome {
+    metric?: string;
+    expectedChange?: string | number;
+}
+export interface ImplementationSchedule {
+    startDate?: Date;
+    endDate?: Date;
+    steps?: Array<{ phase: string; window: string; action: string }>;
+}
+export interface ResourceUsage {
+    amount?: number;
+    unit?: string;
+}
 export interface AvailableResource { }
-export interface CalibrationStatus { }
+export interface CalibrationStatus {
+    status?: string;
+}
 export interface Condition { }
 export interface Testimonial { }
 export interface ImplementationGuide { }
-export interface BenchmarkComparison { }
+export interface BenchmarkComparison {
+    [key: string]: unknown;
+}

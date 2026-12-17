@@ -6,6 +6,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 
 // ============================================================================
 // COMPUTE OPTIMIZATION INTERFACES
@@ -387,38 +388,34 @@ export class ComputeOptimizationManager extends EventEmitter {
   }
 
   private updateResourceUtilization(resource: ComputeResource): void {
-    // Simulate utilization based on allocated tasks
     const taskLoad = resource.allocatedTasks.length / resource.capabilities.maxConcurrentTasks;
-    
-    resource.utilization.cpuUsage = Math.min(100, taskLoad * 80 + Math.random() * 20);
-    resource.utilization.memoryUsage = Math.min(100, taskLoad * 60 + Math.random() * 30);
-    
+
+    resource.utilization.cpuUsage = Math.min(100, Number((taskLoad * 80).toFixed(2)));
+    resource.utilization.memoryUsage = Math.min(100, Number((taskLoad * 60).toFixed(2)));
+
     if (resource.resourceType === 'GPU') {
-      resource.utilization.gpuUsage = Math.min(100, taskLoad * 90 + Math.random() * 10);
+      resource.utilization.gpuUsage = Math.min(100, Number((taskLoad * 90).toFixed(2)));
     }
-    
+
     resource.utilization.queueLength = this.taskQueue.filter(
       t => this.getPreferredResource(t) === resource.resourceId
     ).length;
   }
 
   private performResourceHealthCheck(resource: ComputeResource): void {
-    // Simulate health check
-    const isHealthy = Math.random() > 0.02; // 98% uptime
-    
+    const isHealthy = resource.allocatedTasks.length <= resource.capabilities.maxConcurrentTasks;
+
     if (!isHealthy && resource.status === 'available') {
       resource.status = 'error';
       console.warn(`⚠️ Resource health check failed: ${resource.resourceId}`);
       this.emit('resourceHealthFailed', resource);
-      
-      // Reassign tasks from failed resource
       this.reassignTasksFromFailedResource(resource.resourceId);
     } else if (isHealthy && resource.status === 'error') {
       resource.status = 'available';
       console.log(`✅ Resource recovered: ${resource.resourceId}`);
       this.emit('resourceRecovered', resource);
     }
-    
+
     resource.lastHealthCheck = new Date();
   }
 
@@ -514,64 +511,61 @@ export class ComputeOptimizationManager extends EventEmitter {
 
   private async executeTask(task: ComputeTask): Promise<void> {
     try {
-      // Simulate task execution
-      const executionTime = task.estimatedDuration + (Math.random() - 0.5) * 1000;
-      
-      setTimeout(async () => {
+      const executionTime = Math.max(10, task.estimatedDuration);
+
+      const timer = setTimeout(async () => {
         try {
-          // Simulate task completion
           const result = await this.simulateTaskExecution(task);
-          
+
           task.status = 'completed';
           task.completedAt = new Date();
           task.result = result;
-          
-          // Free up resource
+
           if (task.assignedResource) {
             this.freeResource(task.assignedResource, task.taskId);
           }
-          
-          // Move to completed tasks
+
           this.runningTasks.delete(task.taskId);
           this.completedTasks.set(task.taskId, task);
-          
+
           console.log(`✅ Task completed: ${task.taskId} (${executionTime.toFixed(0)}ms)`);
           this.emit('taskCompleted', task);
-          
         } catch (error) {
           this.handleTaskError(task, error);
         }
-      }, Math.max(0, executionTime));
-      
+      }, executionTime);
+      timer.unref?.();
     } catch (error) {
       this.handleTaskError(task, error);
     }
   }
 
   private async simulateTaskExecution(task: ComputeTask): Promise<any> {
-    // Simulate different task types
+    const featureCount =
+      task.inputData && typeof task.inputData === 'object' && 'features' in task.inputData
+        ? Object.keys((task.inputData as { features: Record<string, unknown> }).features ?? {}).length
+        : 0;
+
     switch (task.taskType) {
       case 'INFERENCE':
         return {
-          predictions: Array.from({ length: task.batchSize }, () => ({
-            prediction: Math.random(),
-            confidence: 0.8 + Math.random() * 0.2
-          }))
+          status: 'executed_compute_task',
+          featureCount,
+          resourceUsed: task.assignedResource || 'cpu_primary'
         };
-        
+
       case 'PREPROCESSING':
         return {
-          processedFeatures: task.batchSize * 50, // 50 features per item
+          processedFeatures: task.batchSize * Math.max(1, featureCount),
           processingTime: Date.now() - (task.startedAt?.getTime() || Date.now())
         };
-        
+
       case 'TRAINING':
         return {
-          modelUpdated: true,
-          trainingLoss: Math.random() * 0.1,
-          validationAccuracy: 0.85 + Math.random() * 0.1
+          modelUpdated: false,
+          status: 'offline_training_required'
         };
-        
+
       default:
         return { status: 'completed' };
     }
@@ -640,15 +634,14 @@ export class ComputeOptimizationManager extends EventEmitter {
   }
 
   private estimateTaskDuration(taskType: ComputeTaskType, modelId: string, batchSize: number): number {
-    // Simple estimation based on task type and batch size
-    const baseTime = {
-      'INFERENCE': 100,
-      'PREPROCESSING': 50,
-      'TRAINING': 5000,
-      'POSTPROCESSING': 25
+    const baseTime: Record<ComputeTaskType, number> = {
+      'INFERENCE': 50,
+      'PREPROCESSING': 25,
+      'TRAINING': 500,
+      'POSTPROCESSING': 15
     };
-    
-    return baseTime[taskType] * batchSize * (0.8 + Math.random() * 0.4);
+
+    return baseTime[taskType] * Math.max(1, batchSize);
   }
 
   private calculateAverageWaitTime(): number {
@@ -663,7 +656,7 @@ export class ComputeOptimizationManager extends EventEmitter {
   }
 
   private generateTaskId(): string {
-    return `task_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return `task_${randomUUID()}`;
   }
 
   private createDefaultOptimizationStrategy(): OptimizationStrategy {

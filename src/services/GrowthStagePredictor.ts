@@ -7,6 +7,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 import { 
   FarmContext, 
   CropData, 
@@ -480,18 +481,42 @@ export class GrowthStagePredictor extends EventEmitter {
   ): Promise<PhenologyModelInfo> {
     const key = `${cropData.cropType}_${cropData.variety}`;
     let model = this.phenologyModels.get(key);
-    
+
     if (!model) {
-      // Use generic model for crop type
-      const genericKey = `${cropData.cropType}_generic`;
-      model = this.phenologyModels.get(genericKey);
+      const matchingCropModel = Array.from(this.phenologyModels.values()).find(
+        m => m.cropType === cropData.cropType
+      );
+      if (matchingCropModel) {
+        model = matchingCropModel;
+      }
     }
-    
+
     if (!model) {
-      // Use first available model as fallback
-      model = Array.from(this.phenologyModels.values())[0];
+      model = {
+        modelId: `${cropData.cropType.toLowerCase()}_phenology_baseline`,
+        cropType: cropData.cropType,
+        variety: cropData.variety || 'generic',
+        accuracy: 0.78,
+        lastCalibrationDate: new Date('2024-01-01'),
+        thermalTimeModel: {
+          baseTemperature: 10,
+          optimalTemperature: 25,
+          maximumTemperature: 38,
+          gddRequirements: {
+            GERMINATION: 120,
+            SEEDLING: 280,
+            VEGETATIVE: 750,
+            FLOWERING: 1150,
+            FRUITING: 1550,
+            MATURITY: 1850,
+            HARVEST_READY: 1950
+          }
+        },
+        photoperiodSensitivity: 0.6,
+        vernalizationRequirement: 0
+      };
     }
-    
+
     return model;
   }
 
@@ -502,40 +527,66 @@ export class GrowthStagePredictor extends EventEmitter {
     accumulatedGDD: number;
     dailyGDD: number;
     environmentalConditions: Record<string, number>;
+    hasThermalData: boolean;
+    temperatureSource: 'IOT_SENSOR' | 'WEATHER_OBSERVATION' | 'UNAVAILABLE';
   }> {
     const phenologyModel = await this.selectPhenologyModel(cropData, farmContext);
     const thermalModel = phenologyModel.thermalTimeModel;
-    
+
     let accumulatedGDD = 0;
     let dailyGDD = 0;
     const environmentalConditions: Record<string, number> = {};
-    
-    // Calculate from sensor data if available
+    let hasThermalData = false;
+    let temperatureSource: 'IOT_SENSOR' | 'WEATHER_OBSERVATION' | 'UNAVAILABLE' = 'UNAVAILABLE';
+
+    let avgTemp: number | undefined;
+
     if (farmContext.iotSensorData && farmContext.iotSensorData.length > 0) {
       const recentReadings = farmContext.iotSensorData
         .filter(r => r.readings.temperature !== undefined)
-        .sort((a, b) => b.timestamp.getTime() - a.timestamp.getTime())
-        .slice(0, 30); // Last 30 readings
-      
+        .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime())
+        .slice(0, 30);
+
       if (recentReadings.length > 0) {
-        const avgTemp = recentReadings.reduce((sum, r) => sum + r.readings.temperature!, 0) / recentReadings.length;
-        
-        // Calculate Growing Degree Days
-        dailyGDD = Math.max(0, avgTemp - thermalModel.baseTemperature);
-        
-        // Estimate accumulated GDD since planting
-        const daysSincePlanting = Math.floor(
-          (Date.now() - cropData.plantingDate.getTime()) / (1000 * 60 * 60 * 24)
-        );
-        accumulatedGDD = dailyGDD * daysSincePlanting;
-        
-        environmentalConditions.temperature = avgTemp;
-        environmentalConditions.gdd_accumulated = accumulatedGDD;
-        environmentalConditions.gdd_daily = dailyGDD;
+        avgTemp =
+          recentReadings.reduce((sum, r) => sum + r.readings.temperature!, 0) /
+          recentReadings.length;
+        temperatureSource = 'IOT_SENSOR';
+        hasThermalData = true;
       }
     }
-    
-    return { accumulatedGDD, dailyGDD, environmentalConditions };
+
+    const weather = farmContext.environmentalData?.weather;
+    if (avgTemp === undefined && weather) {
+      if (weather.temperatureC !== undefined) {
+        avgTemp = weather.temperatureC;
+      } else if (weather.tempMinC !== undefined && weather.tempMaxC !== undefined) {
+        avgTemp = (weather.tempMinC + weather.tempMaxC) / 2;
+      }
+      if (avgTemp !== undefined) {
+        temperatureSource = 'WEATHER_OBSERVATION';
+        hasThermalData = true;
+      }
+    }
+
+    if (avgTemp !== undefined) {
+      const effectiveTemp = Math.min(avgTemp, thermalModel.maximumTemperature);
+      dailyGDD = Math.max(0, effectiveTemp - thermalModel.baseTemperature);
+
+      const daysSincePlanting = Math.max(
+        0,
+        Math.floor(
+          (Date.now() - new Date(cropData.plantingDate).getTime()) / (1000 * 60 * 60 * 24)
+        )
+      );
+      accumulatedGDD = dailyGDD * daysSincePlanting;
+
+      environmentalConditions.temperature = avgTemp;
+      environmentalConditions.gdd_accumulated = accumulatedGDD;
+      environmentalConditions.gdd_daily = dailyGDD;
+    }
+
+    return { accumulatedGDD, dailyGDD, environmentalConditions, hasThermalData, temperatureSource };
   }
 
   private async enhanceWithPhenologyModel(
@@ -543,28 +594,63 @@ export class GrowthStagePredictor extends EventEmitter {
     cropData: CropData,
     farmContext: FarmContext,
     phenologyModel: PhenologyModelInfo,
-    thermalTimeAnalysis: any
+    thermalTimeAnalysis: {
+      accumulatedGDD: number;
+      dailyGDD: number;
+      environmentalConditions: Record<string, number>;
+      hasThermalData: boolean;
+      temperatureSource: string;
+    }
   ): Promise<any> {
     const currentStage = cropData.currentGrowthStage;
     const nextStage = this.getNextGrowthStage(currentStage);
-    
-    // Calculate stage progress based on thermal time
     const requiredGDD = phenologyModel.thermalTimeModel.gddRequirements[nextStage];
-    const stageProgress = Math.min(1, thermalTimeAnalysis.accumulatedGDD / requiredGDD);
-    
-    // Estimate next stage date
-    const remainingGDD = requiredGDD - thermalTimeAnalysis.accumulatedGDD;
-    const daysToNextStage = Math.ceil(remainingGDD / Math.max(1, thermalTimeAnalysis.dailyGDD));
+
+    let stageProgress: number;
+    let daysToNextStage: number;
+    let confidence: number;
+    let probability: number;
+    const triggeringFactors: string[] = [];
+
+    if (thermalTimeAnalysis.hasThermalData && thermalTimeAnalysis.dailyGDD > 0) {
+      stageProgress = Math.max(0, Math.min(1, thermalTimeAnalysis.accumulatedGDD / requiredGDD));
+      const remainingGDD = Math.max(0, requiredGDD - thermalTimeAnalysis.accumulatedGDD);
+      daysToNextStage = Math.max(1, Math.ceil(remainingGDD / thermalTimeAnalysis.dailyGDD));
+      confidence = Number(phenologyModel.accuracy.toFixed(2));
+      probability = 0.85;
+      triggeringFactors.push('thermal_time', 'photoperiod');
+    } else {
+      const totalCycleDays = Math.max(
+        30,
+        Math.round(
+          (new Date(cropData.expectedHarvestDate).getTime() -
+            new Date(cropData.plantingDate).getTime()) /
+            (1000 * 60 * 60 * 24)
+        )
+      );
+      const elapsedDays = Math.max(
+        0,
+        Math.round(
+          (Date.now() - new Date(cropData.plantingDate).getTime()) / (1000 * 60 * 60 * 24)
+        )
+      );
+      stageProgress = Math.max(0.05, Math.min(1, elapsedDays / totalCycleDays));
+      daysToNextStage = Math.max(3, Math.round((totalCycleDays * (1 - stageProgress)) / 3));
+      confidence = 0.55;
+      probability = 0.60;
+      triggeringFactors.push('calendar_days_since_planting');
+    }
+
     const nextStageDate = new Date(Date.now() + daysToNextStage * 24 * 60 * 60 * 1000);
-    
+
     return {
       currentStage,
       nextStage,
       nextStageDate,
-      stageProgress,
-      probability: 0.85,
-      confidence: 0.82,
-      triggeringFactors: ['thermal_time', 'photoperiod']
+      stageProgress: Number(stageProgress.toFixed(2)),
+      probability,
+      confidence,
+      triggeringFactors
     };
   }
 
@@ -650,12 +736,48 @@ export class GrowthStagePredictor extends EventEmitter {
   }
 
   private generateRequestId(): string {
-    return `growth_req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return `growth_req_${randomUUID()}`;
   }
 
-  // Additional helper methods...
   private async analyzeEnvironmentalFactors(cropData: CropData, farmContext: FarmContext): Promise<EnvironmentalFactor[]> {
-    return [];
+    const factors: EnvironmentalFactor[] = [];
+    const weather = farmContext.environmentalData?.weather;
+    const temp =
+      farmContext.iotSensorData?.find(r => r.readings.temperature !== undefined)?.readings.temperature ??
+      weather?.temperatureC;
+    const moisture =
+      farmContext.iotSensorData?.find(r => r.readings.soilMoisture !== undefined)?.readings.soilMoisture;
+
+    if (temp !== undefined) {
+      factors.push({
+        factorName: 'Ambient Temperature',
+        currentValue: temp,
+        optimalRange: [15, 30],
+        impact: temp > 35 || temp < 10 ? -0.4 : 0.6,
+        trend: 'STABLE',
+        recommendation:
+          temp > 35
+            ? 'Provide cooling mist or evening irrigation to mitigate high-temperature stress'
+            : temp < 10
+              ? 'Protect seedlings from nocturnal cold injury'
+              : 'Temperature within favorable crop range'
+      });
+    }
+    if (moisture !== undefined) {
+      factors.push({
+        factorName: 'Soil Moisture',
+        currentValue: moisture,
+        optimalRange: [35, 65],
+        impact: moisture < 25 ? -0.5 : 0.7,
+        trend: 'STABLE',
+        recommendation:
+          moisture < 25
+            ? 'Schedule immediate irrigation to restore root-zone moisture'
+            : 'Maintain current soil moisture monitoring cadence'
+      });
+    }
+
+    return factors;
   }
 
   private updateTransitionHistory(cropId: string, transition: GrowthStageTransition): void {
@@ -665,11 +787,40 @@ export class GrowthStagePredictor extends EventEmitter {
   }
 
   private async calculateDevelopmentRate(cropData: CropData, farmContext: FarmContext, history: GrowthStageTransition[]): Promise<number> {
-    return 1.0; // Normal rate
+    const thermal = await this.calculateThermalTime(cropData, farmContext);
+    if (!thermal.hasThermalData) {
+      return 1.0;
+    }
+    return Number(Math.max(0.6, Math.min(1.4, thermal.dailyGDD / 14)).toFixed(2));
   }
 
   private async identifyStressFactors(cropData: CropData, farmContext: FarmContext): Promise<StressFactor[]> {
-    return [];
+    const factors: StressFactor[] = [];
+    const moisture = farmContext.iotSensorData?.find(r => r.readings.soilMoisture !== undefined)?.readings.soilMoisture;
+    const temp =
+      farmContext.iotSensorData?.find(r => r.readings.temperature !== undefined)?.readings.temperature ??
+      farmContext.environmentalData?.weather?.temperatureC;
+
+    if (moisture !== undefined && moisture < 25) {
+      factors.push({
+        stressType: 'WATER_STRESS',
+        severity: Number(Math.min(1, (30 - moisture) / 30).toFixed(2)),
+        duration: 1,
+        impact: `Low root-zone soil moisture (${moisture}%)`,
+        mitigation: 'Irrigate crop according to soil deficit schedule'
+      });
+    }
+    if (temp !== undefined && temp > 38) {
+      factors.push({
+        stressType: 'HEAT_STRESS',
+        severity: Number(Math.min(1, (temp - 35) / 15).toFixed(2)),
+        duration: 1,
+        impact: `High ambient temperature (${temp}°C)`,
+        mitigation: 'Increase irrigation frequency during peak afternoon heat'
+      });
+    }
+
+    return factors;
   }
 
   private async identifyAcceleratingFactors(cropData: CropData, farmContext: FarmContext): Promise<AcceleratingFactor[]> {

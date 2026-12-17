@@ -9,11 +9,15 @@ import {
   initializeDatabase,
 } from './config/database';
 import { testOpenAIConnection } from './config/openai';
-import { initializeIntelligenceServices } from './config/intelligence';
+import {
+  destroyIntelligenceServices,
+  initializeIntelligenceServices,
+} from './config/intelligence';
 import conversationRoutes from './routes/conversation';
 import intelligenceRoutes from './routes/intelligence';
 
 const app = express();
+export { app };
 const PORT = process.env.PORT || 3000;
 let server: http.Server | null = null;
 let isShuttingDown = false;
@@ -157,18 +161,19 @@ async function shutdown(signal: string): Promise<void> {
     server = null;
   }
 
+  destroyIntelligenceServices();
   await closeDatabaseConnections();
   process.exit(0);
 }
 
-// Graceful shutdown
-process.on('SIGTERM', () => {
-  void shutdown('SIGTERM');
-});
+if (require.main === module) {
+  process.on('SIGTERM', () => {
+    void shutdown('SIGTERM');
+  });
 
-process.on('SIGINT', () => {
-  void shutdown('SIGINT');
-});
+  process.on('SIGINT', () => {
+    void shutdown('SIGINT');
+  });
 
-// Start the server
-startServer();
+  startServer();
+}

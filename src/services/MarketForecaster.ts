@@ -7,7 +7,8 @@
  */
 
 import { EventEmitter } from 'events';
-import { FarmContext, CropData } from '../types/intelligence';
+import { randomUUID } from 'crypto';
+import { FarmContext, CropData, PriceData } from '../types/intelligence';
 import { MLInfrastructureManager, MLPredictionRequest } from '../ml/MLInfrastructure';
 
 // ============================================================================
@@ -26,6 +27,9 @@ export interface MarketForecast {
   riskFactors: MarketRiskFactor[];
   recommendations: MarketRecommendation[];
   confidence: number;
+  dataSource?: 'PERSISTED_PRICE_HISTORY' | 'BASELINE_CATALOG_STANDALONE' | 'UNAVAILABLE';
+  missingInputs?: string[];
+  limitations?: string[];
 }
 
 export interface PriceForecast {
@@ -224,6 +228,7 @@ export interface MarketForecasterConfig {
   enableRealTimeMonitoring: boolean;
   volatilityThreshold: number;
   confidenceThreshold: number;
+  strictMarketDataOnly?: boolean;
 }
 
 export const defaultMarketForecasterConfig: MarketForecasterConfig = {
@@ -232,7 +237,8 @@ export const defaultMarketForecasterConfig: MarketForecasterConfig = {
   monitoringIntervalMs: 1800000,
   enableRealTimeMonitoring: true,
   volatilityThreshold: 0.3,
-  confidenceThreshold: 0.7
+  confidenceThreshold: 0.7,
+  strictMarketDataOnly: false
 };
 
 // ============================================================================
@@ -244,12 +250,129 @@ export class MarketForecaster extends EventEmitter {
   private marketData: Map<string, any[]> = new Map();
   private priceHistory: Map<string, PriceHistory[]> = new Map();
   private config: MarketForecasterConfig;
+  private monitoringInterval?: NodeJS.Timeout;
 
   constructor(mlInfrastructure: MLInfrastructureManager, config: MarketForecasterConfig) {
     super();
     this.mlInfrastructure = mlInfrastructure;
     this.config = config;
     this.initializeMarketForecaster();
+  }
+
+  /**
+   * Load persisted mandi/market price observations for a crop/region
+   */
+  setPersistedPriceHistory(cropType: string, region: string, records: PriceData[]): void {
+    const sorted = [...records]
+      .filter(r => Number.isFinite(r.price) && r.price > 0)
+      .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    const basePrice =
+      sorted.length > 0
+        ? sorted.reduce((s, r) => s + r.price, 0) / sorted.length
+        : this.getBasePriceForCrop(cropType);
+
+    const mapped: PriceHistory[] = sorted.map(r => ({
+      date: new Date(r.date),
+      price: r.price,
+      volume: r.volume ?? 0,
+      marketCondition:
+        (r.marketCondition as MarketCondition) ||
+        this.determineMarketCondition(r.price, basePrice)
+    }));
+
+    const key = `${cropType}_${region}`;
+    this.priceHistory.set(key, mapped);
+    this.priceHistory.set(`${cropType}_ANY`, mapped);
+  }
+
+  /**
+   * Generate forecast strictly from persisted / supplied market price records
+   * without inventing fake mandi prices when data is empty.
+   */
+  async forecastFromPersistedHistory(
+    cropType: string,
+    region: string,
+    persistedPrices: PriceData[],
+    forecastHorizon: number = 90
+  ): Promise<MarketForecast> {
+    const matching = persistedPrices.filter(
+      p =>
+        p.cropType === cropType &&
+        (!region || region === 'DEFAULT' || p.region.toLowerCase() === region.toLowerCase())
+    );
+    const effective = matching.length > 0 ? matching : persistedPrices.filter(p => p.cropType === cropType);
+
+    if (effective.length === 0) {
+      return {
+        cropType,
+        region,
+        forecastDate: new Date(),
+        priceForecasts: [],
+        marketTrends: [],
+        optimalSellingWindows: [],
+        demandAnalysis: {
+          currentDemand: 0,
+          demandTrend: 'STABLE',
+          seasonalDemand: [],
+          demandDrivers: [],
+          demandForecast: [],
+          elasticity: 0
+        },
+        supplyAnalysis: {
+          currentSupply: 0,
+          supplyTrend: 'STABLE',
+          competitorAnalysis: [],
+          supplyConstraints: [],
+          supplyForecast: [],
+          marketShare: 0
+        },
+        riskFactors: [],
+        recommendations: [
+          {
+            recommendationId: `rec_market_missing_${randomUUID()}`,
+            type: 'PRICE_STRATEGY',
+            priority: 'MEDIUM',
+            action: `Record regional mandi price history for ${cropType} before relying on automated price forecasts`,
+            timing: 'Before harvest sale',
+            expectedBenefit: 'Enables data-backed price trend and selling window forecasts',
+            riskLevel: 'LOW',
+            implementationSteps: ['Collect at least 2-7 daily mandi price entries for the crop/region'],
+            costBenefit: {
+              implementationCost: 0,
+              expectedRevenue: 0,
+              netBenefit: 0,
+              roi: 0,
+              paybackPeriod: 0
+            }
+          }
+        ],
+        confidence: 0,
+        dataSource: 'UNAVAILABLE',
+        missingInputs: ['market_price_history'],
+        limitations: [
+          `No persisted market price history found for ${cropType}; forecasts suppressed rather than inventing mandi prices.`
+        ]
+      };
+    }
+
+    this.setPersistedPriceHistory(cropType, region, effective);
+    const forecast = await this.generateMarketForecast(cropType, region, forecastHorizon);
+    const limitations: string[] = [];
+    if (effective.length < 7) {
+      limitations.push(
+        `Only ${effective.length} persisted price point(s) available; trend confidence is reduced until at least 7 observations exist.`
+      );
+    }
+    return {
+      ...forecast,
+      dataSource: 'PERSISTED_PRICE_HISTORY',
+      missingInputs: effective.length < 7 ? ['extended_market_price_series'] : [],
+      limitations,
+      confidence:
+        effective.length < 7
+          ? Number(Math.min(0.65, forecast.confidence).toFixed(2))
+          : forecast.confidence
+    };
   }
 
   /**
@@ -264,6 +387,12 @@ export class MarketForecaster extends EventEmitter {
     
     try {
       console.log(`📈 Generating market forecast for ${cropType} in ${region}`);
+
+      const key = `${cropType}_${region}`;
+      const existingHistory = this.priceHistory.get(key) ?? this.priceHistory.get(`${cropType}_ANY`) ?? [];
+      if (this.config.strictMarketDataOnly && existingHistory.length === 0) {
+        return await this.forecastFromPersistedHistory(cropType, region, [], forecastHorizon);
+      }
       
       const mlRequest: MLPredictionRequest = {
         requestId: this.generateRequestId(),
@@ -273,7 +402,7 @@ export class MarketForecaster extends EventEmitter {
         batchSize: 1
       };
       
-      const mlResponse = await this.mlInfrastructure.predict(mlRequest);
+      await this.mlInfrastructure.predict(mlRequest);
       const priceForecasts = await this.generatePriceForecasts(cropType, region, forecastHorizon);
       const marketTrends = await this.analyzeMarketTrends(cropType, region);
       const sellingWindows = await this.identifyOptimalSellingWindows(priceForecasts, marketTrends);
@@ -293,7 +422,13 @@ export class MarketForecaster extends EventEmitter {
         supplyAnalysis,
         riskFactors,
         recommendations,
-        confidence: this.calculateOverallConfidence(priceForecasts, marketTrends)
+        confidence: this.calculateOverallConfidence(priceForecasts, marketTrends),
+        dataSource: existingHistory.length > 0 ? 'PERSISTED_PRICE_HISTORY' : 'BASELINE_CATALOG_STANDALONE',
+        missingInputs: existingHistory.length > 0 ? [] : ['market_price_history'],
+        limitations:
+          existingHistory.length > 0
+            ? []
+            : ['Using deterministic seasonal catalog reference curves (no live/persisted mandi series supplied).']
       };
       
       const processingTime = Date.now() - startTime;
@@ -463,13 +598,15 @@ export class MarketForecaster extends EventEmitter {
   private async initializeMarketForecaster(): Promise<void> {
     try {
       console.log('📈 Initializing Market Forecaster...');
-      await this.loadHistoricalMarketData();
+      if (!this.config.strictMarketDataOnly) {
+        await this.loadHistoricalMarketData();
+      }
       this.setupPriceTracking();
-      
+
       if (this.config.enableRealTimeMonitoring) {
         this.startMarketMonitoring();
       }
-      
+
       console.log('✅ Market Forecaster initialized');
     } catch (error) {
       console.error('❌ Failed to initialize Market Forecaster:', error);
@@ -480,34 +617,34 @@ export class MarketForecaster extends EventEmitter {
   private async loadHistoricalMarketData(): Promise<void> {
     const crops = ['WHEAT', 'RICE', 'COTTON', 'MAIZE', 'SOYBEAN'];
     const regions = ['NORTH_INDIA', 'SOUTH_INDIA', 'CENTRAL_INDIA', 'WEST_INDIA'];
-    
+
     for (const crop of crops) {
       for (const region of regions) {
-        const priceHistory = this.generateSimulatedPriceHistory(crop, region);
+        const priceHistory = this.generateDeterministicBaselineHistory(crop);
         const key = `${crop}_${region}`;
         this.priceHistory.set(key, priceHistory);
       }
     }
   }
 
-  private generateSimulatedPriceHistory(cropType: string, region: string): PriceHistory[] {
+  private generateDeterministicBaselineHistory(cropType: string): PriceHistory[] {
     const history: PriceHistory[] = [];
     const basePrice = this.getBasePriceForCrop(cropType);
-    
+
     for (let i = 365; i >= 0; i--) {
       const date = new Date(Date.now() - i * 24 * 60 * 60 * 1000);
       const seasonalFactor = this.getSeasonalFactor(cropType, date.getMonth());
-      const randomFactor = 0.95 + Math.random() * 0.1;
-      const currentPrice = basePrice * seasonalFactor * randomFactor;
-      
+      const smoothCycle = 1 + 0.02 * Math.sin(i * 0.25);
+      const currentPrice = basePrice * seasonalFactor * smoothCycle;
+
       history.push({
         date,
         price: Math.round(currentPrice),
-        volume: Math.floor(1000 + Math.random() * 5000),
+        volume: 2500 + Math.round(500 * Math.cos(i * 0.2)),
         marketCondition: this.determineMarketCondition(currentPrice, basePrice)
       });
     }
-    
+
     return history;
   }
 
@@ -548,36 +685,59 @@ export class MarketForecaster extends EventEmitter {
   ): Promise<PriceForecast[]> {
     const forecasts: PriceForecast[] = [];
     const key = `${cropType}_${region}`;
-    let priceHistory = this.priceHistory.get(key) || [];
-    
-    // If no history exists for this crop/region, generate it on the fly
+    let priceHistory = this.priceHistory.get(key) ?? this.priceHistory.get(`${cropType}_ANY`) ?? [];
+
     if (priceHistory.length === 0) {
-      console.log(`📊 Generating price history for unknown crop/region: ${cropType} in ${region}`);
-      priceHistory = this.generateSimulatedPriceHistory(cropType, region);
+      if (this.config.strictMarketDataOnly) {
+        return [];
+      }
+      priceHistory = this.generateDeterministicBaselineHistory(cropType);
       this.priceHistory.set(key, priceHistory);
     }
-    
+
     const latestPrice = priceHistory[priceHistory.length - 1].price;
-    
+    const returns: number[] = [];
+    for (let j = 1; j < priceHistory.length; j++) {
+      if (priceHistory[j - 1].price > 0) {
+        returns.push((priceHistory[j].price - priceHistory[j - 1].price) / priceHistory[j - 1].price);
+      }
+    }
+    const meanReturn = returns.length > 0 ? returns.reduce((s, r) => s + r, 0) / returns.length : 0;
+    const dailyVol =
+      returns.length > 1
+        ? Math.min(
+            0.08,
+            Math.max(
+              0.02,
+              Math.sqrt(returns.reduce((s, r) => s + Math.pow(r - meanReturn, 2), 0) / returns.length)
+            )
+          )
+        : 0.05;
+
     for (let i = 1; i <= forecastHorizon; i++) {
       const forecastDate = new Date(Date.now() + i * 24 * 60 * 60 * 1000);
       const trendFactor = this.calculateTrendFactor(priceHistory, i);
-      const seasonalFactor = this.getSeasonalFactor(cropType, forecastDate.getMonth());
-      const volatilityFactor = 0.95 + Math.random() * 0.1;
-      
-      const predictedPrice = latestPrice * trendFactor * seasonalFactor * volatilityFactor;
-      const priceRange: [number, number] = [predictedPrice * 0.9, predictedPrice * 1.1];
-      
+      const seasonalRatio =
+        this.getSeasonalFactor(cropType, forecastDate.getMonth()) /
+        Math.max(0.5, this.getSeasonalFactor(cropType, new Date().getMonth()));
+
+      const predictedPrice = Math.max(1, latestPrice * trendFactor * (0.7 + 0.3 * seasonalRatio));
+      const bandRatio = Math.min(0.24, Math.max(0.06, dailyVol * Math.sqrt(Math.min(i, 30))));
+      const priceRange: [number, number] = [
+        predictedPrice * (1 - bandRatio),
+        predictedPrice * (1 + bandRatio)
+      ];
+
       forecasts.push({
         date: forecastDate,
         predictedPrice: Math.round(predictedPrice),
         priceRange: [Math.round(priceRange[0]), Math.round(priceRange[1])],
-        confidence: Math.max(0.5, 0.9 - (i / forecastHorizon) * 0.4),
+        confidence: Number(Math.max(0.45, 0.9 - (i / Math.max(1, forecastHorizon)) * 0.4).toFixed(2)),
         influencingFactors: this.generateInfluencingFactors(cropType, i),
         marketConditions: this.determineMarketCondition(predictedPrice, latestPrice)
       });
     }
-    
+
     return forecasts;
   }
 
@@ -619,9 +779,19 @@ export class MarketForecaster extends EventEmitter {
   }
 
   private createMarketContext(cropType: string, region: string): any {
+    const now = Date.now();
     return {
-      farmProfile: { farmId: 'market_analysis', location: { latitude: 28.6, longitude: 77.2 } },
-      currentCrops: [{ cropType, variety: 'standard' }],
+      farmProfile: { farmId: 'market_analysis', farmSize: 1, location: { latitude: 28.6, longitude: 77.2 } },
+      currentCrops: [{
+        cropId: 'market_crop',
+        cropType,
+        variety: 'standard',
+        areaPlanted: 1,
+        targetYield: 1000,
+        plantingDate: new Date(now - 30 * 24 * 60 * 60 * 1000),
+        expectedHarvestDate: new Date(now + 60 * 24 * 60 * 60 * 1000),
+        currentGrowthStage: 'VEGETATIVE'
+      }],
       environmentalData: {},
       historicalData: {},
       iotSensorData: [],
@@ -630,7 +800,7 @@ export class MarketForecaster extends EventEmitter {
   }
 
   private generateRequestId(): string {
-    return `market_req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return `market_req_${randomUUID()}`;
   }
 
   private async analyzeMarketTrends(cropType: string, region: string): Promise<MarketTrend[]> {
@@ -920,14 +1090,32 @@ export class MarketForecaster extends EventEmitter {
   }
 
   private async getCurrentMarketData(cropType: string, region: string): Promise<any> {
+    const key = `${cropType}_${region}`;
+    const history = this.priceHistory.get(key) ?? this.priceHistory.get(`${cropType}_ANY`) ?? [];
+
+    if (history.length > 0) {
+      const latest = history[history.length - 1];
+      const prices = history.slice(-30).map(p => p.price);
+      const mean = prices.reduce((s, p) => s + p, 0) / prices.length;
+      const std = Math.sqrt(
+        prices.reduce((s, p) => s + Math.pow(p - mean, 2), 0) / Math.max(1, prices.length)
+      );
+      const volatility = mean > 0 ? Number((std / mean).toFixed(3)) : 0;
+
+      return {
+        currentPrice: Math.round(latest.price),
+        volatility,
+        supply: latest.volume || 1000,
+        demand: latest.volume || 1000
+      };
+    }
+
     const basePrice = this.getBasePriceForCrop(cropType);
-    const currentPrice = basePrice * (0.95 + Math.random() * 0.1);
-    
     return {
-      currentPrice: Math.round(currentPrice),
-      volatility: 0.2 + Math.random() * 0.2,
-      supply: 9000 + Math.random() * 2000,
-      demand: 9500 + Math.random() * 1000
+      currentPrice: Math.round(basePrice),
+      volatility: 0.12,
+      supply: 10000,
+      demand: 10000
     };
   }
 
@@ -936,9 +1124,17 @@ export class MarketForecaster extends EventEmitter {
   }
 
   private startMarketMonitoring(): void {
-    setInterval(() => {
+    this.monitoringInterval = setInterval(() => {
       this.performMarketHealthCheck();
     }, this.config.monitoringIntervalMs);
+    this.monitoringInterval.unref?.();
+  }
+
+  destroy(): void {
+    if (this.monitoringInterval) {
+      clearInterval(this.monitoringInterval);
+      this.monitoringInterval = undefined;
+    }
   }
 
   private performMarketHealthCheck(): void {

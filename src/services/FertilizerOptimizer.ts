@@ -7,7 +7,8 @@
  */
 
 import { EventEmitter } from 'events';
-import { FarmContext, CropData } from '../types/intelligence';
+import { randomUUID } from 'crypto';
+import { FarmContext, CropData, SoilTestRecord } from '../types/intelligence';
 import { MLInfrastructureManager, MLPredictionRequest } from '../ml/MLInfrastructure';
 
 // ============================================================================
@@ -32,6 +33,9 @@ export interface FertilizerOptimizationPlan {
   sustainabilityMetrics: SustainabilityMetrics;
   confidence: number;
   validUntil: Date;
+  missingInputs?: string[];
+  limitations?: string[];
+  priceBasis?: 'DOCUMENTED_REFERENCE_PRICES' | 'SUPPLIED';
 }
 
 export interface FertilizerRecommendation {
@@ -70,6 +74,8 @@ export interface SoilAnalysisResults {
   soilHealth: SoilHealth;
   recommendations: SoilRecommendation[];
   retestingSchedule: RetestingSchedule;
+  missingLabData?: string[];
+  soilDataSource?: 'LABORATORY_RESULTS' | 'PARTIAL_LAB_AND_SENSORS' | 'BASELINE_ESTIMATE_NO_LAB_DATA' | 'NO_LAB_DATA';
 }
 
 export interface OrganicVsChemicalAnalysis {
@@ -1142,7 +1148,8 @@ export class FertilizerOptimizer extends EventEmitter {
    */
   async optimizeFertilization(
     farmContext: FarmContext,
-    planningHorizon: number = 120 // days (4 months)
+    planningHorizon: number = 120, // days (4 months)
+    options: { strictLabData?: boolean } = {}
   ): Promise<FertilizerOptimizationPlan> {
     const startTime = Date.now();
     
@@ -1165,8 +1172,8 @@ export class FertilizerOptimizer extends EventEmitter {
       // Get ML-based fertilizer predictions
       const mlResponse = await this.mlInfrastructure.predict(mlRequest);
       
-      // Analyze soil conditions
-      const soilAnalysisResults = await this.analyzeSoilConditions(farmContext);
+      // Analyze soil conditions from real lab / sensor records
+      const soilAnalysisResults = await this.analyzeSoilConditions(farmContext, options);
       
       // Calculate crop nutrient requirements
       const nutrientManagementPlan = await this.createNutrientManagementPlan(
@@ -1232,6 +1239,16 @@ export class FertilizerOptimizer extends EventEmitter {
         organicVsChemicalAnalysis
       );
       
+      const missingInputs = [...(soilAnalysisResults.missingLabData ?? [])];
+      const limitations: string[] = [
+        'Fertilizer product cost estimates use documented reference unit prices unless local dealer quotes are supplied.'
+      ];
+      if (missingInputs.length > 0) {
+        limitations.push(
+          `Missing soil parameters (${missingInputs.join(', ')}) limit nutrient-specific dosing precision until a soil lab test is recorded.`
+        );
+      }
+
       const optimizationPlan: FertilizerOptimizationPlan = {
         planId: `fertilizer_plan_${Date.now()}`,
         farmId: farmContext.farmProfile.farmId,
@@ -1249,7 +1266,10 @@ export class FertilizerOptimizer extends EventEmitter {
         monitoringPlan,
         sustainabilityMetrics,
         confidence: this.calculatePlanConfidence(mlResponse, soilAnalysisResults),
-        validUntil: new Date(Date.now() + planningHorizon * 24 * 60 * 60 * 1000)
+        validUntil: new Date(Date.now() + planningHorizon * 24 * 60 * 60 * 1000),
+        missingInputs,
+        limitations,
+        priceBasis: 'DOCUMENTED_REFERENCE_PRICES'
       };
       
       // Cache the optimization plan
@@ -1276,43 +1296,66 @@ export class FertilizerOptimizer extends EventEmitter {
    */
   async analyzeSoilNutrientStatus(
     farmId: string,
-    soilSamples?: SoilSample[]
+    soilSamples?: SoilSample[],
+    persistedSoilTests?: SoilTestRecord[],
+    strictLabData: boolean = false
   ): Promise<SoilAnalysisResults> {
     try {
       console.log(`🧪 Analyzing soil nutrient status for farm ${farmId}`);
-      
+
+      if (persistedSoilTests !== undefined) {
+        return this.buildSoilAnalysisFromSoilConditions(
+          {
+            ph: persistedSoilTests[0]?.ph,
+            organicMatterPct: persistedSoilTests[0]?.organicMatterPct,
+            nitrogenPpm: persistedSoilTests[0]?.nitrogenPpm,
+            phosphorusPpm: persistedSoilTests[0]?.phosphorusPpm,
+            potassiumPpm: persistedSoilTests[0]?.potassiumPpm,
+            electricalConductivity: persistedSoilTests[0]?.electricalConductivity,
+            latestSampleDate: persistedSoilTests[0]?.sampleDate,
+            samples: persistedSoilTests
+          },
+          undefined,
+          strictLabData
+        );
+      }
+
       // Use provided samples or get latest from database
       const samples = soilSamples || await this.getLatestSoilSamples(farmId);
-      
+
       // Process laboratory results
       const laboratoryResults = await this.processLaboratoryResults(samples);
-      
+      const missingLabData =
+        samples.length === 0
+          ? ['ph', 'nitrogen_ppm', 'phosphorus_ppm', 'potassium_ppm', 'organic_matter_pct']
+          : [];
+
       // Analyze soil properties
       const soilProperties = await this.analyzeSoilProperties(laboratoryResults);
-      
+
       // Assess nutrient availability
       const nutrientAvailability = await this.assessNutrientAvailability(
         laboratoryResults,
         soilProperties
       );
-      
+
       // Evaluate soil health
       const soilHealth = await this.evaluateSoilHealth(
         laboratoryResults,
         soilProperties,
         nutrientAvailability
       );
-      
+
       // Generate soil recommendations
       const recommendations = await this.generateSoilRecommendations(
         laboratoryResults,
         soilHealth,
         nutrientAvailability
       );
-      
+
       // Create retesting schedule
       const retestingSchedule = this.createRetestingSchedule(laboratoryResults);
-      
+
       const analysisResults: SoilAnalysisResults = {
         analysisId: `soil_analysis_${Date.now()}`,
         sampleDate: new Date(),
@@ -1321,17 +1364,19 @@ export class FertilizerOptimizer extends EventEmitter {
         nutrientAvailability,
         soilHealth,
         recommendations,
-        retestingSchedule
+        retestingSchedule,
+        missingLabData,
+        soilDataSource:
+          samples.length === 0 ? 'BASELINE_ESTIMATE_NO_LAB_DATA' : 'LABORATORY_RESULTS'
       };
-      
+
       // Cache results
       this.soilTestResults.set(farmId, analysisResults);
-      
+
       console.log(`✅ Soil analysis completed: ${recommendations.length} recommendations generated`);
-      
+
       this.emit('soilAnalysisCompleted', { farmId, results: analysisResults });
       return analysisResults;
-      
     } catch (error) {
       console.error(`❌ Soil analysis failed for farm ${farmId}:`, error);
       throw error;
@@ -1761,141 +1806,200 @@ export class FertilizerOptimizer extends EventEmitter {
     ];
   }
 
-  private async analyzeSoilConditions(farmContext: FarmContext): Promise<SoilAnalysisResults> {
+  private async analyzeSoilConditions(
+    farmContext: FarmContext,
+    options: { strictLabData?: boolean } = {}
+  ): Promise<SoilAnalysisResults> {
     console.log('🧪 Analyzing soil conditions...');
-    
-    const laboratoryResults = this.getBaselineLaboratoryResults();
-    
+
+    const soilCond = farmContext.environmentalData?.soilConditions;
+    const sensorPh = farmContext.iotSensorData?.find(r => r.readings.soilPH !== undefined)?.readings.soilPH;
+    const soilTypeRaw = farmContext.farmProfile.soilType;
+    const soilTexture =
+      typeof soilTypeRaw === 'string' && soilTypeRaw.trim()
+        ? soilTypeRaw.trim().toUpperCase()
+        : soilTypeRaw && typeof soilTypeRaw === 'object' && !Array.isArray(soilTypeRaw) && typeof (soilTypeRaw as Record<string, unknown>).texture === 'string'
+          ? String((soilTypeRaw as Record<string, unknown>).texture).toUpperCase()
+          : 'LOAM';
+
+    return await this.buildSoilAnalysisFromSoilConditions(
+      soilCond,
+      sensorPh,
+      Boolean(options.strictLabData),
+      soilTexture
+    );
+  }
+
+  private async buildSoilAnalysisFromSoilConditions(
+    soilCond: FarmContext['environmentalData']['soilConditions'] | undefined,
+    sensorPh: number | undefined,
+    strictLabData: boolean,
+    soilTexture: string = 'LOAM'
+  ): Promise<SoilAnalysisResults> {
+    const ph = soilCond?.ph ?? sensorPh;
+    const nitrogenPpm = soilCond?.nitrogenPpm;
+    const phosphorusPpm = soilCond?.phosphorusPpm;
+    const potassiumPpm = soilCond?.potassiumPpm;
+    const organicMatterPct = soilCond?.organicMatterPct;
+
+    const missingLabData: string[] = [];
+    if (ph === undefined) missingLabData.push('ph');
+    if (nitrogenPpm === undefined) missingLabData.push('nitrogen_ppm');
+    if (phosphorusPpm === undefined) missingLabData.push('phosphorus_ppm');
+    if (potassiumPpm === undefined) missingLabData.push('potassium_ppm');
+    if (organicMatterPct === undefined) missingLabData.push('organic_matter_pct');
+
+    const hasAnyLabMeasurement =
+      soilCond?.ph !== undefined ||
+      nitrogenPpm !== undefined ||
+      phosphorusPpm !== undefined ||
+      potassiumPpm !== undefined ||
+      organicMatterPct !== undefined;
+
+    if (!hasAnyLabMeasurement && !strictLabData) {
+      const laboratoryResults = this.getBaselineLaboratoryResults();
+      const soilProperties: SoilProperties = {
+        texture: soilTexture as SoilProperties['texture'],
+        structure: 'GRANULAR',
+        porosity: 45,
+        bulkDensity: 1.3,
+        waterHoldingCapacity: 180,
+        permeability: 'MODERATE',
+        organicMatter: 2.8,
+        pH: ph ?? 6.2,
+        electricalConductivity: soilCond?.electricalConductivity ?? 0.8
+      };
+      const nutrientAvailability = await this.assessNutrientAvailability(laboratoryResults, soilProperties);
+      const soilHealth = await this.evaluateSoilHealth(laboratoryResults, soilProperties, nutrientAvailability);
+      const recommendations = await this.generateSoilRecommendations(laboratoryResults, soilHealth, nutrientAvailability);
+
+      return {
+        analysisId: `soil_analysis_${Date.now()}`,
+        sampleDate: soilCond?.latestSampleDate ?? new Date(),
+        laboratoryResults,
+        soilProperties,
+        nutrientAvailability,
+        soilHealth,
+        recommendations,
+        retestingSchedule: this.createRetestingSchedule(laboratoryResults),
+        missingLabData,
+        soilDataSource: 'BASELINE_ESTIMATE_NO_LAB_DATA'
+      };
+    }
+
+    const laboratoryResults: LaboratoryResult[] = [];
+    if (ph !== undefined) {
+      laboratoryResults.push({
+        resultId: 'ph_result',
+        testParameter: 'pH',
+        measuredValue: ph,
+        unit: 'pH units',
+        referenceRange: { min: 6.0, max: 7.5, optimal: 6.8 },
+        interpretation: ph < 6.0 ? 'LOW' : ph > 7.8 ? 'HIGH' : 'ADEQUATE',
+        reliability: soilCond?.ph !== undefined ? 0.95 : 0.78,
+        testMethod: soilCond?.ph !== undefined ? 'Laboratory electrode method' : 'IoT soil pH sensor'
+      });
+    }
+    if (nitrogenPpm !== undefined) {
+      laboratoryResults.push({
+        resultId: 'nitrogen_result',
+        testParameter: 'Available Nitrogen',
+        measuredValue: nitrogenPpm,
+        unit: 'ppm',
+        referenceRange: { min: 40, max: 80, optimal: 60 },
+        interpretation: nitrogenPpm < 40 ? 'LOW' : nitrogenPpm > 90 ? 'HIGH' : 'ADEQUATE',
+        reliability: 0.92,
+        testMethod: 'Persisted soil lab report'
+      });
+    }
+    if (phosphorusPpm !== undefined) {
+      laboratoryResults.push({
+        resultId: 'phosphorus_result',
+        testParameter: 'Available Phosphorus',
+        measuredValue: phosphorusPpm,
+        unit: 'ppm',
+        referenceRange: { min: 30, max: 60, optimal: 45 },
+        interpretation: phosphorusPpm < 30 ? 'LOW' : phosphorusPpm > 70 ? 'HIGH' : 'ADEQUATE',
+        reliability: 0.92,
+        testMethod: 'Persisted soil lab report'
+      });
+    }
+    if (potassiumPpm !== undefined) {
+      laboratoryResults.push({
+        resultId: 'potassium_result',
+        testParameter: 'Available Potassium',
+        measuredValue: potassiumPpm,
+        unit: 'ppm',
+        referenceRange: { min: 150, max: 300, optimal: 225 },
+        interpretation: potassiumPpm < 150 ? 'LOW' : potassiumPpm > 350 ? 'HIGH' : 'ADEQUATE',
+        reliability: 0.90,
+        testMethod: 'Persisted soil lab report'
+      });
+    }
+    if (organicMatterPct !== undefined) {
+      laboratoryResults.push({
+        resultId: 'organic_matter_result',
+        testParameter: 'Organic Matter',
+        measuredValue: organicMatterPct,
+        unit: 'percentage',
+        referenceRange: { min: 3.0, max: 6.0, optimal: 4.5 },
+        interpretation: organicMatterPct < 3.0 ? 'LOW' : 'ADEQUATE',
+        reliability: 0.88,
+        testMethod: 'Persisted soil lab report'
+      });
+    }
+
     const soilProperties: SoilProperties = {
-      texture: 'LOAM',
+      texture: soilTexture as SoilProperties['texture'],
       structure: 'GRANULAR',
       porosity: 45,
       bulkDensity: 1.3,
       waterHoldingCapacity: 180,
       permeability: 'MODERATE',
-      organicMatter: 2.8,
-      pH: 6.2,
-      electricalConductivity: 0.8
+      organicMatter: organicMatterPct ?? 0,
+      pH: ph ?? 7.0,
+      electricalConductivity: soilCond?.electricalConductivity ?? 0
     };
-    
-    const nutrientAvailability: NutrientAvailability = {
-      availabilityId: `availability_${Date.now()}`,
-      nutrientForms: [
-        {
-          nutrientType: 'NITROGEN',
-          availableForm: 'NITRATE',
-          concentration: 30,
-          availability: 0.85
-        },
-        {
-          nutrientType: 'PHOSPHORUS',
-          availableForm: 'ORTHOPHOSPHATE',
-          concentration: 25,
-          availability: 0.60
-        },
-        {
-          nutrientType: 'POTASSIUM',
-          availableForm: 'EXCHANGEABLE',
-          concentration: 180,
-          availability: 0.90
-        }
-      ],
-      availabilityFactors: [],
-      seasonalVariation: [],
-      uptakeEfficiency: [],
-      interactionEffects: []
-    };
-    
-    const soilHealth: SoilHealth = {
-      healthId: `health_${Date.now()}`,
-      biologicalActivity: {
-        microbialBiomass: 450, // mg C/kg soil
-        enzymeActivity: 0.75,
-        respirationRate: 25,
-        diversityIndex: 0.68
-      },
-      chemicalBalance: {
-        cationExchangeCapacity: 18,
-        baseSaturation: 75,
-        nutrientBalance: 0.72,
-        pHBufferCapacity: 0.65
-      },
-      physicalCondition: {
-        aggregateStability: 0.78,
-        infiltrationRate: 25,
-        compactionLevel: 'LIGHT',
-        porosity: 45
-      },
-      overallHealthScore: 0.73,
-      healthIndicators: [],
-      improvementRecommendations: []
-    };
-    
-    const recommendations: SoilRecommendation[] = [
-      {
-        recommendationId: 'phosphorus_deficiency',
-        recommendationType: 'NUTRIENT_ADDITION',
+
+    const nutrientAvailability = await this.assessNutrientAvailability(laboratoryResults, soilProperties);
+    const soilHealth = await this.evaluateSoilHealth(laboratoryResults, soilProperties, nutrientAvailability);
+    const recommendations = await this.generateSoilRecommendations(laboratoryResults, soilHealth, nutrientAvailability);
+
+    if (missingLabData.length > 0) {
+      recommendations.push({
+        recommendationId: 'conduct_soil_lab_test',
+        recommendationType: 'PH_ADJUSTMENT',
         priority: 'HIGH',
-        description: 'Apply phosphorus fertilizer to correct deficiency',
-        implementationSteps: [
-          {
-            stepNumber: 1,
-            description: 'Apply DAP fertilizer at 100 kg/ha',
-            timeframe: 7,
-            resources: ['DAP fertilizer', 'Spreader equipment'],
-            cost: 850
-          }
-        ],
+        description: `Missing soil test measurements (${missingLabData.join(', ')}). Submit laboratory soil sample before heavy nutrient application.`,
+        implementationSteps: [],
         expectedOutcome: {
-          outcomeType: 'NUTRIENT_CORRECTION',
-          expectedImprovement: 80,
-          timeToRealization: 14,
-          persistenceDuration: 90
+          outcomeType: 'SOIL_HEALTH',
+          expectedImprovement: 30,
+          timeToRealization: 7,
+          persistenceDuration: 180
         },
-        timeframe: 14,
-        cost: 850
-      },
-      {
-        recommendationId: 'organic_matter_improvement',
-        recommendationType: 'ORGANIC_MATTER',
-        priority: 'MEDIUM',
-        description: 'Increase organic matter content through compost application',
-        implementationSteps: [
-          {
-            stepNumber: 1,
-            description: 'Apply 5 tons/ha of quality compost',
-            timeframe: 30,
-            resources: ['Organic compost', 'Spreading equipment'],
-            cost: 1250
-          }
-        ],
-        expectedOutcome: {
-          outcomeType: 'SOIL_IMPROVEMENT',
-          expectedImprovement: 25,
-          timeToRealization: 60,
-          persistenceDuration: 365
-        },
-        timeframe: 30,
-        cost: 1250
-      }
-    ];
-    
+        timeframe: 7,
+        cost: 0
+      });
+    }
+
+    const soilDataSource = hasAnyLabMeasurement
+      ? missingLabData.length === 0
+        ? 'LABORATORY_RESULTS'
+        : 'PARTIAL_LAB_AND_SENSORS'
+      : 'NO_LAB_DATA';
+
     return {
       analysisId: `soil_analysis_${Date.now()}`,
-      sampleDate: new Date(),
+      sampleDate: soilCond?.latestSampleDate ?? new Date(),
       laboratoryResults,
       soilProperties,
       nutrientAvailability,
       soilHealth,
       recommendations,
-      retestingSchedule: {
-        scheduleId: `retest_${Date.now()}`,
-        nextTestDate: new Date(Date.now() + 365 * 24 * 60 * 60 * 1000), // 1 year
-        testingFrequency: 'ANNUAL',
-        parametersToTest: ['pH', 'NPK', 'Organic Matter', 'Micronutrients'],
-        seasonalConsiderations: [],
-        triggerEvents: []
-      }
+      retestingSchedule: this.createRetestingSchedule(laboratoryResults),
+      missingLabData,
+      soilDataSource
     };
   }
 
@@ -2173,7 +2277,7 @@ export class FertilizerOptimizer extends EventEmitter {
 
   // Additional helper methods and placeholder implementations would continue here...
   private generateRequestId(): string {
-    return `fertilizer_req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return `fertilizer_req_${randomUUID()}`;
   }
 
   private extractSoilNutrientStatus(soilAnalysis: SoilAnalysisResults): SoilNutrientStatus {
@@ -2406,10 +2510,17 @@ export class FertilizerOptimizer extends EventEmitter {
 
   private calculatePlanConfidence(mlResponse: any, soilAnalysis: SoilAnalysisResults): number {
     const mlConfidence = mlResponse?.confidence || 0.8;
+    const missingCount = soilAnalysis.missingLabData?.length ?? 0;
+    if (soilAnalysis.soilDataSource === 'NO_LAB_DATA' && soilAnalysis.laboratoryResults.length === 0) {
+      return Number(Math.max(0.25, Math.min(0.45, mlConfidence * 0.5)).toFixed(2));
+    }
     const soilDataQuality = soilAnalysis.laboratoryResults.length > 0
       ? soilAnalysis.laboratoryResults.reduce((sum, r) => sum + r.reliability, 0) / soilAnalysis.laboratoryResults.length
-      : 0.7;
-    return (mlConfidence + soilDataQuality) / 2;
+      : 0.65;
+    const completenessPenalty = missingCount > 0 && soilAnalysis.soilDataSource === 'PARTIAL_LAB_AND_SENSORS'
+      ? Math.min(0.2, missingCount * 0.04)
+      : 0;
+    return Number(Math.max(0.25, Math.min(0.95, (mlConfidence + soilDataQuality) / 2 - completenessPenalty)).toFixed(2));
   }
 
   private emitOptimizationAlerts(plan: FertilizerOptimizationPlan): void {

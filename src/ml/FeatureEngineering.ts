@@ -230,27 +230,94 @@ export class FeatureEngineer {
     const features: Record<string, number> = {};
     
     // Farm profile features
-    features.farm_size = farmContext.farmProfile.farmSize;
-    features.latitude = farmContext.farmProfile.location.latitude;
-    features.longitude = farmContext.farmProfile.location.longitude;
-    features.altitude = farmContext.farmProfile.location.altitude || 0;
+    features.farm_size = farmContext.farmProfile.farmSize ?? 0;
+    features.latitude = farmContext.farmProfile.location?.latitude ?? 0;
+    features.longitude = farmContext.farmProfile.location?.longitude ?? 0;
+    features.altitude = farmContext.farmProfile.location?.altitude || 0;
     
     // Crop features
     if (farmContext.currentCrops.length > 0) {
       const primaryCrop = farmContext.currentCrops[0];
-      
-      features.crop_type_encoded = this.encodeCropType(primaryCrop.cropType);
-      features.area_planted = primaryCrop.areaPlanted;
-      features.target_yield = primaryCrop.targetYield;
+      const cropEncoded = this.encodeCropType(primaryCrop.cropType);
+
+      features.crop_type = cropEncoded;
+      features.crop_type_encoded = cropEncoded;
+      features.area_planted = primaryCrop.areaPlanted ?? 0;
+      features.target_yield = primaryCrop.targetYield || 0;
       features.days_since_planting = this.calculateDaysSincePlanting(primaryCrop.plantingDate);
       features.days_to_harvest = this.calculateDaysToHarvest(primaryCrop.expectedHarvestDate);
       features.growth_stage_encoded = this.encodeGrowthStage(primaryCrop.currentGrowthStage);
     }
-    
+
+    // Persisted historical yield features (if available)
+    const prevYields = farmContext.historicalData?.previousYields ?? [];
+    if (prevYields.length > 0) {
+      const validYields = prevYields
+        .map((y) => y.actualYieldKg)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+      if (validYields.length > 0) {
+        features.historical_yield_count = validYields.length;
+        features.historical_yield_mean = this.calculateMean(validYields);
+      }
+    }
+
+    // Persisted weather observation features (if available)
+    const weather = farmContext.environmentalData?.weather;
+    if (weather) {
+      if (weather.temperatureC !== undefined) {
+        features.weather_temperature = weather.temperatureC;
+        features.temperature = weather.temperatureC;
+      } else if (weather.tempMinC !== undefined && weather.tempMaxC !== undefined) {
+        const midTemp = (weather.tempMinC + weather.tempMaxC) / 2;
+        features.weather_temperature = midTemp;
+        features.temperature = midTemp;
+      }
+      if (weather.humidityPct !== undefined) {
+        features.weather_humidity = weather.humidityPct;
+        features.humidity = weather.humidityPct;
+      }
+      if (weather.rainfallMm !== undefined) {
+        features.weather_rainfall = weather.rainfallMm;
+        features.rainfall = weather.rainfallMm;
+      }
+      if (weather.windSpeedKmh !== undefined) {
+        features.weather_wind_speed = weather.windSpeedKmh;
+      }
+      if (weather.evapotranspirationMm !== undefined) {
+        features.weather_evapotranspiration = weather.evapotranspirationMm;
+      }
+    }
+
+    // Persisted soil test features (if available)
+    const soil = farmContext.environmentalData?.soilConditions;
+    if (soil) {
+      if (soil.ph !== undefined) features.soil_ph = soil.ph;
+      if (soil.organicMatterPct !== undefined) features.soil_organic_matter_pct = soil.organicMatterPct;
+      if (soil.nitrogenPpm !== undefined) features.soil_nitrogen_ppm = soil.nitrogenPpm;
+      if (soil.phosphorusPpm !== undefined) features.soil_phosphorus_ppm = soil.phosphorusPpm;
+      if (soil.potassiumPpm !== undefined) features.soil_potassium_ppm = soil.potassiumPpm;
+    }
+
     // Sensor data features (if available)
     if (farmContext.iotSensorData && farmContext.iotSensorData.length > 0) {
       const sensorFeatures = await this.extractSensorFeatures(farmContext.iotSensorData);
       Object.assign(features, sensorFeatures);
+
+      if (features.temperature === undefined && sensorFeatures.temperature_mean !== undefined) {
+        features.temperature = sensorFeatures.temperature_mean;
+      }
+      if (features.humidity === undefined && sensorFeatures.humidity_mean !== undefined) {
+        features.humidity = sensorFeatures.humidity_mean;
+      }
+      if (features.rainfall === undefined && sensorFeatures.rainfall_mean !== undefined) {
+        features.rainfall = sensorFeatures.rainfall_mean;
+      }
+      if (sensorFeatures.soil_moisture_mean !== undefined) {
+        features.soil_moisture = sensorFeatures.soil_moisture_mean;
+      }
+      if (features.soil_ph === undefined && sensorFeatures.soil_ph_mean !== undefined) {
+        features.soil_ph = sensorFeatures.soil_ph_mean;
+      }
     }
     
     // Seasonal features
@@ -269,12 +336,12 @@ export class FeatureEngineer {
     
     if (sensorReadings.length === 0) return features;
     
-    // Get recent readings (last 24 hours)
-    const recentReadings = sensorReadings.filter(
-      r => Date.now() - r.timestamp.getTime() < 24 * 60 * 60 * 1000
+    // Get recent readings (last 24 hours; fall back to available recent readings if all older)
+    const nowMs = Date.now();
+    const last24hReadings = sensorReadings.filter(
+      r => nowMs - new Date(r.timestamp).getTime() < 24 * 60 * 60 * 1000
     );
-    
-    if (recentReadings.length === 0) return features;
+    const recentReadings = last24hReadings.length > 0 ? last24hReadings : sensorReadings.slice(0, 50);
     
     // Aggregate sensor values
     const sensorValues = {
@@ -312,14 +379,38 @@ export class FeatureEngineer {
     }
     
     // Calculate statistical features for each sensor type
+    const snakeAliases: Record<string, string> = {
+      soilMoisture: 'soil_moisture',
+      soilPH: 'soil_ph',
+      lightIntensity: 'light_intensity',
+      windSpeed: 'wind_speed',
+    };
+
     for (const [sensorType, values] of Object.entries(sensorValues)) {
       if (values.length > 0) {
-        features[`${sensorType}_mean`] = this.calculateMean(values);
-        features[`${sensorType}_std`] = this.calculateStandardDeviation(values);
-        features[`${sensorType}_min`] = Math.min(...values);
-        features[`${sensorType}_max`] = Math.max(...values);
-        features[`${sensorType}_median`] = this.calculateMedian(values);
-        features[`${sensorType}_trend`] = this.calculateTrend(values);
+        const mean = this.calculateMean(values);
+        const std = this.calculateStandardDeviation(values);
+        const min = Math.min(...values);
+        const max = Math.max(...values);
+        const median = this.calculateMedian(values);
+        const trend = this.calculateTrend(values);
+
+        features[`${sensorType}_mean`] = mean;
+        features[`${sensorType}_std`] = std;
+        features[`${sensorType}_min`] = min;
+        features[`${sensorType}_max`] = max;
+        features[`${sensorType}_median`] = median;
+        features[`${sensorType}_trend`] = trend;
+
+        const alias = snakeAliases[sensorType];
+        if (alias) {
+          features[`${alias}_mean`] = mean;
+          features[`${alias}_std`] = std;
+          features[`${alias}_min`] = min;
+          features[`${alias}_max`] = max;
+          features[`${alias}_median`] = median;
+          features[`${alias}_trend`] = trend;
+        }
       }
     }
     
@@ -518,12 +609,18 @@ export class FeatureEngineer {
     return stageEncoding[growthStage] || 0;
   }
 
-  private calculateDaysSincePlanting(plantingDate: Date): number {
-    return Math.floor((Date.now() - plantingDate.getTime()) / (1000 * 60 * 60 * 24));
+  private calculateDaysSincePlanting(plantingDate?: Date | string): number {
+    if (!plantingDate) return 0;
+    const ms = new Date(plantingDate).getTime();
+    if (!Number.isFinite(ms)) return 0;
+    return Math.floor((Date.now() - ms) / (1000 * 60 * 60 * 24));
   }
 
-  private calculateDaysToHarvest(harvestDate: Date): number {
-    return Math.floor((harvestDate.getTime() - Date.now()) / (1000 * 60 * 60 * 24));
+  private calculateDaysToHarvest(harvestDate?: Date | string): number {
+    if (!harvestDate) return 0;
+    const ms = new Date(harvestDate).getTime();
+    if (!Number.isFinite(ms)) return 0;
+    return Math.floor((ms - Date.now()) / (1000 * 60 * 60 * 24));
   }
 
   private calculateMean(values: number[]): number {

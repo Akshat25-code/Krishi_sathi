@@ -3,6 +3,7 @@
  */
 
 import { EventEmitter } from 'events';
+import { randomUUID } from 'crypto';
 import { FarmContext, CropData } from '../types/intelligence';
 import { MLInfrastructureManager, MLPredictionRequest } from '../ml/MLInfrastructure';
 import {
@@ -242,7 +243,7 @@ export class InputCostOptimizer extends EventEmitter {
   }
 
   private generateRequestId(): string {
-    return `input_cost_req_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    return `input_cost_req_${randomUUID()}`;
   }
 
   private async analyzeInputCosts(farmContext: FarmContext): Promise<InputOptimization[]> {
